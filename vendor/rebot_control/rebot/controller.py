@@ -37,6 +37,7 @@ import math
 import signal
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from typing import Iterator, Sequence
 
@@ -118,6 +119,7 @@ class ReBotRSMITController:
             for _ in self.config.motors
         ]
 
+        self._home_waypoints: Iterator[list[float]] | None = None
         self.target_lock = threading.RLock()
         self.io_lock = threading.RLock()
         self.shutdown_lock = threading.Lock()
@@ -139,6 +141,7 @@ class ReBotRSMITController:
         self.thermal_return_requested = False
         self.emergency_disconnect_requested = False
 
+        self._return_trace = deque(maxlen=1024)
         self.shutdown_reason = ""
         self.signal_count = 0
         self.last_error: Exception | None = None
@@ -254,6 +257,7 @@ class ReBotRSMITController:
             with self.target_lock:
                 self.target_positions[:] = current_positions
                 self.command_positions[:] = current_positions
+                self._home_waypoints = None
 
             print(
                 "[Connect / 连接] Current angles: "
@@ -366,8 +370,15 @@ class ReBotRSMITController:
         while not self.worker_stop_event.is_set():
             try:
                 with self.target_lock:
+                    targets = self.target_positions
+                    if self._home_waypoints is not None:
+                        waypoint = next(self._home_waypoints, None)
+                        if waypoint is None:
+                            self._home_waypoints = None
+                        else:
+                            targets = waypoint + targets[6:]
                     for index in range(self.motor_count):
-                        target = self.target_positions[index]
+                        target = targets[index]
                         command = self.command_positions[index]
 
                         error = target - command
@@ -486,7 +497,29 @@ class ReBotRSMITController:
             positions.append(math.radians(value))
 
         with self.target_lock:
+            self._home_waypoints = None
             self.target_positions[:] = positions
+
+    def set_home_target(self, angles_deg: Sequence[float]) -> float:
+        """Schedule a synchronized J1–J6 move on the MIT sender and return its duration."""
+        with self.target_lock:
+            if self.shutdown_started:
+                raise RuntimeError('控制器正在停机，中止 HOME 规划')
+            self.set_joint_angles(angles_deg)
+            start = self.command_positions[:6]
+            goal = self.target_positions[:6]
+            travel = max(abs(b - a) / speed for a, b, speed in
+                         zip(start, goal, self.max_speeds_rad_s))
+            # DigitalTwin safe_home uses twice the longest axis travel time.
+            steps = max(1, math.ceil(2.0 * travel * self.control_hz))
+            self._home_waypoints = self._home_samples(start, goal, steps)
+            return steps / self.control_hz
+
+    def _home_samples(self, start, goal, steps):
+        for tick in range(1, steps):
+            progress = self._minimum_jerk(tick / steps)
+            yield [a + (b - a) * progress for a, b in zip(start, goal)]
+        yield goal
 
     def set_joint_angle(
         self,
@@ -510,6 +543,8 @@ class ReBotRSMITController:
             raise ValueError("Invalid angle_deg / angle_deg 无效")
 
         with self.target_lock:
+            if joint_id <= 6:
+                self._home_waypoints = None
             self.target_positions[joint_id - 1] = (
                 math.radians(value)
             )
@@ -877,6 +912,11 @@ class ReBotRSMITController:
         alpha = max(0.0, min(1.0, alpha))
         return alpha * alpha * (3.0 - 2.0 * alpha)
 
+    @staticmethod
+    def _minimum_jerk(alpha: float) -> float:
+        alpha = max(0.0, min(1.0, alpha))
+        return alpha**3 * (10.0 + alpha * (-15.0 + 6.0 * alpha))
+
     def request_stop(
         self,
         *,
@@ -885,6 +925,7 @@ class ReBotRSMITController:
         thermal: bool = False,
         emergency: bool = False,
         wait: bool = False,
+        position_return_factory=None,
     ) -> None:
         """Request a stop. The first call creates the safe shutdown thread.
         请求停止。第一次调用会创建安全停止线程。"""
@@ -906,6 +947,7 @@ class ReBotRSMITController:
 
                 self.shutdown_thread = threading.Thread(
                     target=self._shutdown_worker,
+                    args=(position_return_factory,),
                     name="rebot-rs-safe-shutdown",
                     daemon=True,
                 )
@@ -924,6 +966,7 @@ class ReBotRSMITController:
         *,
         return_to_zero: bool = True,
         wait: bool = True,
+        position_return_factory=None,
     ) -> None:
         """
         Stop interface called by external programs.
@@ -941,9 +984,10 @@ class ReBotRSMITController:
             reason="Program called arm.stop() / 程序调用 arm.stop()",
             return_to_zero=return_to_zero,
             wait=wait,
+            position_return_factory=position_return_factory,
         )
 
-    def _shutdown_worker(self) -> None:
+    def _shutdown_worker(self, position_return_factory=None) -> None:
         print(
             f"\n[Stop / 停止] Reason: {self.shutdown_reason}"
             f" / 原因：{self.shutdown_reason}"
@@ -989,7 +1033,7 @@ class ReBotRSMITController:
                 and self.controller is not None
                 and self.motors
             ):
-                self._safe_return_to_zero()
+                self._safe_return_to_zero(position_return_factory)
 
         except Exception as error:
             print(
@@ -1000,14 +1044,37 @@ class ReBotRSMITController:
             self._disable_and_close()
 
             self.started = False
-            self.shutdown_done_event.set()
+            try:
+                for elapsed, phase, cmd, actual in self._return_trace:
+                    print(f"[回零诊断] t={elapsed:.3f}s {phase} J2/J3/J4 指令°={cmd} 反馈°={actual}")
+                print("[Stop / 停止] Safe stop sequence complete / 安全停止流程完成")
+            finally:
+                self._return_trace.clear()
+                self.shutdown_done_event.set()
 
-            print("[Stop / 停止] Safe stop sequence complete / 安全停止流程完成")
+    def _safe_return_to_zero(self, position_return_factory=None) -> None:
+        """Use minimum jerk for a normal return and the thermal profile on overheat."""
 
-    def _safe_return_to_zero(self) -> None:
-        """Use a smoothstep trajectory to slowly return all joints to zero.
-        使用 smoothstep 轨迹缓慢返回全部关节零点。"""
+        start_time = time.monotonic()
 
+        def record(phase, commands, *, direct=None):
+            # Diagnostics read SDK memory only. Never add a CAN transaction or
+            # wait for stdout while the return trajectory is being sent.
+            cmd = None
+            try:
+                cmd = [round(math.degrees(v), 2) for v in commands[1:4]]
+                if direct is None:
+                    samples = [motor.get_state_snapshot() for motor in self.motors[1:4]]
+                    actual = [round(math.degrees(s.state.pos), 2)
+                              if s is not None and 0 <= s.feedback_age_s <= 0.04
+                              and math.isfinite(s.state.pos) else None for s in samples]
+                else:
+                    actual = [round(math.degrees(v), 2) for v in direct[1:4]]
+                self._return_trace.append((time.monotonic() - start_time, phase, cmd, actual))
+            except Exception:
+                self._return_trace.append((time.monotonic() - start_time, phase, cmd, None))
+
+        send_return = self._send_mit_positions
         try:
             start_positions = self._read_positions_rad()
 
@@ -1024,6 +1091,17 @@ class ReBotRSMITController:
                     self.command_positions.copy()
                 )
 
+            record("切换前（起点回退为指令）", start_positions)
+        else:
+            record("切换前（直接读数）", self.command_positions, direct=start_positions)
+            if (position_return_factory is not None and not self.thermal_return_requested
+                    and (self.control_thread is None or not self.control_thread.is_alive())):
+                try:
+                    send_return = position_return_factory(
+                        self.command_positions.copy(), start_positions, start_time)
+                except Exception as error:
+                    print(f"[回零诊断] 普通退出使用位置回零：{error}")
+
         target_positions = [
             0.0 for _ in self.config.motors
         ]
@@ -1036,10 +1114,13 @@ class ReBotRSMITController:
             else return_zero_config.max_speed_deg_s
         )
 
-        # The maximum slope of smoothstep is 1.5. / smoothstep 的最大斜率为 1.5。
+        # Keep the thermal trajectory and duration. Normal minimum-jerk
+        # returns have peak slope 15/8 at the midpoint.
+        profile = self._smoothstep if self.thermal_return_requested else self._minimum_jerk
+        peak_slope = 1.5 if self.thermal_return_requested else 1.875
         required_times = [
             (
-                1.5
+                peak_slope
                 * abs(math.degrees(position))
                 / speed_deg_s
             )
@@ -1053,7 +1134,7 @@ class ReBotRSMITController:
 
         steps = max(
             2,
-            int(round(duration_s * self.control_hz)),
+            math.ceil(duration_s * self.control_hz),
         )
 
         print(
@@ -1074,6 +1155,7 @@ class ReBotRSMITController:
         last_thermal_check = -float("inf")
 
         completed = True
+        next_sample = start_time
 
         for step_index in range(1, steps + 1):
             if self.abort_return_event.is_set():
@@ -1133,7 +1215,7 @@ class ReBotRSMITController:
                         completed = False
                         break
 
-            alpha = self._smoothstep(
+            alpha = profile(
                 step_index / steps
             )
 
@@ -1147,7 +1229,7 @@ class ReBotRSMITController:
             ]
 
             try:
-                self._send_mit_positions(
+                sent_positions = send_return(
                     commands,
                     lock_timeout=self._IO_LOCK_SHUTDOWN_TIMEOUT_S,
                 )
@@ -1165,15 +1247,21 @@ class ReBotRSMITController:
                 self.command_positions[:] = commands
                 self.target_positions[:] = commands
 
+            if now >= next_sample:
+                record("回零途中", commands if sent_positions is None else sent_positions)
+                next_sample = now + 0.05
             next_tick += period
             sleep_time = next_tick - time.perf_counter()
 
             if sleep_time > 0:
                 time.sleep(sleep_time)
+            else:
+                # A delayed tick must not trigger a burst of catch-up packets.
+                next_tick = time.perf_counter()
 
         if completed:
             try:
-                self._send_mit_positions(
+                send_return(
                     target_positions,
                     lock_timeout=self._IO_LOCK_SHUTDOWN_TIMEOUT_S,
                 )
@@ -1191,10 +1279,12 @@ class ReBotRSMITController:
                 self.command_positions[:] = target_positions
                 self.target_positions[:] = target_positions
 
+            record("最后零位指令", target_positions)
             time.sleep(
                 self.config.return_zero.settle_time_s
             )
 
+            record("准备失能", target_positions)
             print(
                 "[Return-to-zero / 回零] Zero sent and hold complete, "
                 "ready to disable / "

@@ -283,12 +283,10 @@ class RobotProcess:
             if motion is not None:
                 args += ['--gain', str(motion['gain']), '--gain-x', str(motion['gain_x']),
                          '--max-vel', str(motion['max_vel'])]
-                if speed in ('slow', 'medium'):
-                    args += ['--home-speed', '4']
             elif speed == 'slow':
-                args += ['--gain', '1.5', '--gain-x', '1.5', '--max-vel', '0.10', '--home-speed', '4']
+                args += ['--gain', '1.5', '--gain-x', '1.5', '--max-vel', '0.10']
             elif speed == 'medium':
-                args += ['--gain', '1.9', '--gain-x', '1.9', '--max-vel', '0.25', '--home-speed', '4']
+                args += ['--gain', '1.9', '--gain-x', '1.9', '--max-vel', '0.25']
             env = os.environ.copy()
             env.pop('REBOT_TELEMETRY_PORT', None)
             env.pop('REBOT_TELEMETRY_TOKEN', None)

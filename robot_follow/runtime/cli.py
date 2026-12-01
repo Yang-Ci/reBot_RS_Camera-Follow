@@ -1,7 +1,10 @@
 """Command-line interface for the local robot runtime."""
 
 import argparse
+import math
 from pathlib import Path
+
+HOME_SPEED_LIMIT_DEG_S = math.degrees(0.5)  # DigitalTwin safe_home max_vel in rad/s
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,8 +28,8 @@ def parse_args(argv=None):
                    help="兼容旧命令：Gemini 336 使用 URDF 名义相机位姿")
     p.add_argument("--home-j34-tolerance", type=float, default=2.0, metavar="DEG",
                    help="普通 HOME 的 J3/J4 实际到位容差，范围 2~4°")
-    p.add_argument("--home-speed", type=float, default=15.0, metavar="DEG_S",
-                   help="普通 HOME 速度上限，范围 0~15°/s")
+    p.add_argument("--home-speed", type=float, default=HOME_SPEED_LIMIT_DEG_S, metavar="DEG_S",
+                   help="普通 HOME 速度上限，默认 0.5 rad/s（约 28.65°/s），可调低")
     p.add_argument("--stationary-joint-hold", action=argparse.BooleanOptionalAction,
                    default=None, help="手掌静止时保持关节指令位置；不指定时使用相机配置")
     p.add_argument("--keep-gripper-position", action="store_true",

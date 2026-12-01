@@ -25,7 +25,8 @@ class HomeResult:
 
 
 def initialize_home(robot: RobotControl, home: np.ndarray, options: HomeOptions,
-                    validate_recovery: Callable, tcp_kinematics: Callable) -> HomeResult:
+                    validate_recovery: Callable, tcp_kinematics: Callable,
+                    cancel_requested: Callable[[], bool] | None = None) -> HomeResult:
     """Verify feedback, move to HOME and establish the fixed orientation."""
     current = robot.get_current_pos()
     command = robot.get_command_pos()
@@ -52,8 +53,10 @@ def initialize_home(robot: RobotControl, home: np.ndarray, options: HomeOptions,
         singular = np.linalg.svd(jacobian, compute_uv=False)
         print(f'[HOME] 最小雅可比奇异值 {singular[-1]:.5f}；'
               '近限位模式使用低关节速度', flush=True)
-    robot.move_to_joints(command_home, speed_deg_s=4.0 if near_limit else options.speed_deg_s,
+    speed = 4.0 if near_limit else options.speed_deg_s
+    robot.move_to_joints(command_home, speed_deg_s=speed,
                          timeout=25.0 if near_limit else 15.0,
+                         synchronized_home=True, cancel_requested=cancel_requested,
                          allow_limit_recovery=near_limit,
                          actual_tolerance_deg=tolerance,
                          require_exact_target=near_limit,

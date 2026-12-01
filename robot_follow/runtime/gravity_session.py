@@ -6,7 +6,7 @@ import time
 from collections import deque
 import numpy as np
 
-from robot_follow.control.gravity_sender import GravitySender
+from robot_follow.control.gravity_sender import GravitySender, gravity_model_parameters, gravity_from_feedback
 from robot_follow.control.gravity_teaching import GravityTeachingPolicy
 
 
@@ -45,17 +45,14 @@ class GravitySession:
         q, sampled, finished = self._read()
         # The model and configured vendor scale are nominal. Limit commands to
         # half the URDF effort limits until hardware commissioning.
-        limits = np.array([self.robot.model.effortLimit[
-            self.robot.model.joints[self.robot.model.getJointId(name)].idx_v]
-            for name in self.robot.joint_names], dtype=float) * .5
-        scale = np.array([1., .98, .98, 1., 1., 1.])
+        gravity, limits = gravity_model_parameters(self.robot)
         kp = np.array([motor.kp for motor in arm.config.motors[:6]], dtype=float)
         kd = np.array([motor.kd for motor in arm.config.motors[:6]], dtype=float)
         def jacobian(value):
             _, _, matrix = self.robot.tcp_pose_and_jacobian(value, np.zeros(3))
             return matrix
         self.policy = GravityTeachingPolicy(
-            lambda value: self.robot.gravity_torque(value) * scale, jacobian,
+            gravity, jacobian,
             limits, hold_kp=kp, hold_kd=kd)
         command = self.policy.update(q, finished)
         self.sender.publish(command, sampled)
@@ -115,7 +112,16 @@ class GravitySession:
         """Handoff from current measured pose and use the SDK return sequence."""
         if not self.attached:
             return
-        q, _, _ = self._read()  # Never hand off using stale or fabricated values.
-        self.sender.detach(q)
-        self.attached = False
+        q, sampled, _ = self._read()
+
+        return_gravity = gravity_from_feedback(
+            self.robot, q, sampled, self.policy.gravity, self.policy.torque_limit, self.clock)
+        self.sender.prepare_return(q, return_gravity)
         self.robot.stop()
+        self.sender.finish_return()
+        self.attached = False
+        if self.sender.return_fallback is not None:
+            print(f'[重力示教] 回零期间补偿已渐退为位置控制：{self.sender.return_warning}', flush=True)
+        elif self.sender.return_started is not None:
+            print(f'[重力示教] 回零 J4 重力前馈指令：交接 {self.sender.handoff[1][3]:.2f} Nm，'
+                  f'末帧 {self.sender.last_sent[1][3]:.2f} Nm', flush=True)

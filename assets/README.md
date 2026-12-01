@@ -2,7 +2,7 @@
 
 本目录和 `vendor/` 包含运行所需的项目内资源，不要求额外克隆源码仓库。
 
-- `robot/description/urdf/ReBot_Arm_RS.urdf`：控制与重力计算模型，来自 Seeed-Projects/reBotArm_control_py，提交 `3524ebc5316985d6d74fe30269ae771fea715507`。仅将网格引用改为指向本目录共用的 `meshes_rs/`；关节、动力学和惯量未改动。
+- `robot/description/urdf/ReBot_Arm_RS.urdf`：控制与重力计算模型，采用官方实测的 RS 连杆和夹爪质量属性。本地网格路径为 `meshes_rs/`。末端额外固定了 0.150 kg 试验载荷 `wrist_camera_payload`，质心取 Gemini 305 名义机身几何中心，惯量按均匀方盒估算。此模型的载荷固定，不随网页切换相机；真实支架质量与组合质心尚未测量。[官方 URDF（131dcf2）](https://github.com/Seeed-Projects/reBotArm_control_py/blob/131dcf2c252802be54903e3f14c3222e16ce4125/urdf/RS/urdf/ReBot_Arm_RS.urdf)
 - `robot/description/urdf/ReBot_Arm_RS_visual.urdf` 和 `robot/description/meshes_rs/`：网页模型，来自 Yang-Ci/ReBot_Arm_DigitalTwin_RS，提交 `68ff6e45701ebee5d580066260700f907457423f`。
 - `wrist-cameras/`：Gemini 2 模型、参考 URDF 及其来源信息；详细来源见 `source.json`，相关许可证位于 `licenses/`。
 - `../vendor/rebot_control/`：LAN-GER/rebot_control 控制器和配置，提交 `a901ec109ad99d7140c9b2110c618f54a9107ae9`。

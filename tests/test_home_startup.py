@@ -48,6 +48,18 @@ class HomeInitializationTests(unittest.TestCase):
         robot.set_joint_speed_cap.assert_called_once_with(4.)
         self.assertAlmostEqual(robot.recovery_max_speed, np.deg2rad(2.))
 
+    def test_slow_large_j3_move_requests_synchronized_home(self):
+        home = np.zeros(6)
+        home[2] = np.deg2rad(68.5)
+        robot = self.make_robot(np.zeros(6), home)
+        with mock.patch('robot_follow.runtime.home.time.sleep'):
+            initialize_home(robot, home, HomeOptions(False, 0., 3.5, 4., False),
+                            lambda *a, **k: False, mock.Mock())
+        move = robot.move_to_joints.call_args.kwargs
+        self.assertEqual(move['speed_deg_s'], 4.)
+        self.assertTrue(move['synchronized_home'])
+        self.assertTrue(move['raise_on_timeout'])
+
     def test_mismatched_starting_feedback_prevents_motion(self):
         home = np.zeros(6)
         robot = self.make_robot(home, home)

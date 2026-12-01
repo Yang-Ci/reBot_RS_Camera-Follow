@@ -103,8 +103,9 @@ class RobotProcessTests(unittest.TestCase):
         self.robot.start('medium', False)
         args = self.robot.process.args
         for flag, value in (('--gain', '1.9'), ('--gain-x', '1.9'),
-                            ('--max-vel', '0.25'), ('--home-speed', '4')):
+                            ('--max-vel', '0.25')):
             self.assertEqual(args[args.index(flag) + 1], value)
+        self.assertNotIn('--home-speed', args)  # Use the controller's shared HOME default.
         self.assertIn('--keep-gripper-position', args)
 
     def test_custom_motion_is_applied_and_cannot_be_changed_while_running(self):
@@ -112,8 +113,9 @@ class RobotProcessTests(unittest.TestCase):
         self.robot.start('medium', False, motion=motion)
         args = self.robot.process.args
         for flag, value in (('--gain', '1.8'), ('--gain-x', '1.7'),
-                            ('--max-vel', '0.2'), ('--home-speed', '4')):
+                            ('--max-vel', '0.2')):
             self.assertEqual(args[args.index(flag) + 1], value)
+        self.assertNotIn('--home-speed', args)
         self.assertEqual(self.robot.status()['motion_settings'], motion)
         with self.assertRaises(RuntimeError):
             self.robot.start('medium', False, motion=motion)

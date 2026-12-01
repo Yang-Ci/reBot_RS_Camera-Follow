@@ -75,13 +75,8 @@ def main():
                     # stop() requires a fresh measured pose before handoff.
                     if publisher:
                         phase = PhaseTelemetry(robot, publisher).start()
-                    # Detach and synchronize SDK targets before activating return telemetry.
-                    q, _, _ = session._read()
-                    session.sender.detach(q)
-                    session.attached = False
-                    if phase:
                         phase.set_phase('return')
-                    robot.stop()
+                    session.stop()
                     stopped = True
                     break
                 except Exception as exc:

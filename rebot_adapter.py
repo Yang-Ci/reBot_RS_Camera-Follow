@@ -275,6 +275,22 @@ class RebotAdapter:
         """
         return np.deg2rad(self.io.read_joint_positions_deg())
 
+    def read_recent_joint_positions(self):
+        """Read SDK reply caches without sending CAN requests. Time the oldest axis."""
+        started = time.monotonic()
+        motors = self.io.arm.motors[:6]
+        samples = [motor.get_state_snapshot() for motor in motors]
+        if len(samples) != 6 or any(sample is None for sample in samples):
+            raise RuntimeError('关节反馈缓存不完整')
+        ages = np.array([sample.feedback_age_s for sample in samples])
+        actual = np.array([sample.state.pos for sample in samples])
+        stamp = started - float(np.max(ages))
+        if (not np.all(np.isfinite(ages)) or np.any(ages < 0)
+                or time.monotonic() - stamp > 0.040
+                or not np.all(np.isfinite(actual))):
+            raise RuntimeError('关节反馈缓存无效或过期')
+        return actual, stamp
+
     def get_paced_feedback(self, stop_event):
         """Read each joint separately so the MIT sender can run between reads.
 
@@ -370,10 +386,13 @@ class RebotAdapter:
     def move_to_joints(self, q_rad, speed_deg_s=20.0, wait=True, timeout=15.0,
                        allow_limit_recovery=False, actual_tolerance_deg=2.0,
                        require_exact_target=False, raise_on_timeout=False,
-                       report_progress=False, actual_target_rad=None):
+                       report_progress=False, actual_target_rad=None,
+                       synchronized_home=False, cancel_requested=None):
         """关节目标；示教恢复模式允许超限关节保持原位或向限位内移动。"""
         if self.is_stopping():
             raise RuntimeError('控制器正在停机，拒绝关节运动')
+        if cancel_requested is not None and cancel_requested():
+            raise InterruptedError('收到退出请求，取消 HOME 规划')
         lower, upper = self.q_min, self.q_max
         if allow_limit_recovery:
             current = self.get_command_pos()
@@ -394,25 +413,36 @@ class RebotAdapter:
         self.io.arm.set_max_speeds([speed_deg_s] * 6 + [GRIPPER_SPEED_DEG_S])
         q_deg = np.rad2deg(self._q_target).tolist()
         q_deg.append(self._gripper_keep_deg())
-        self.io.send_joint_positions_deg(q_deg)
+        if synchronized_home:
+            duration = self.io.arm.set_home_target(q_deg)
+            timeout = max(timeout, 1.2 * duration + 3.0)
+            print(f'[HOME规划] 六轴同步五次轨迹，预计 {duration:.2f}s，'
+                  f'峰值速度上限 {speed_deg_s:g}°/s', flush=True)
+        else:
+            self.io.send_joint_positions_deg(q_deg)
         if wait:
             t0 = time.time()
             next_report = t0
             arrived = False
+            command_tolerance = 1e-12 if synchronized_home else np.deg2rad(1.0)
             while time.time() - t0 < timeout:
                 if self.is_stopping():
                     raise RuntimeError('控制器正在停机，中止等待关节到位')
+                if cancel_requested is not None and cancel_requested():
+                    self.hold()
+                    raise InterruptedError('收到退出请求，中止 HOME 轨迹')
                 command = self.get_command_pos()
                 report = report_progress and time.time() >= next_report
                 actual = None
-                if report or np.max(np.abs(command - self._q_target)) < np.deg2rad(1.0):
+                at_target = np.max(np.abs(command - self._q_target)) < command_tolerance
+                if report or at_target:
                     actual = self.get_current_pos()
                 if report:
                     print(f'[HOME进度] {time.time()-t0:.1f}s '
                           f'指令误差(度)={np.round(np.rad2deg(command-self._q_target), 2).tolist()} '
                           f'实际误差(度)={np.round(np.rad2deg(actual-actual_target), 2).tolist()}', flush=True)
                     next_report = time.time() + 2.0
-                if np.max(np.abs(command - self._q_target)) < np.deg2rad(1.0):
+                if at_target:
                     if np.all(np.abs(actual - actual_target) < tolerance):
                         arrived = True
                         break
@@ -433,6 +463,22 @@ class RebotAdapter:
 
     def stop(self):
         self.io.stop()
+
+    def stop_from_position_hold(self):
+        """Transfer a settled MIT position hold to gravity-assisted return."""
+        from robot_follow.control.gravity_sender import GravitySender
+        arm = self.io.arm
+        sender = GravitySender(arm)
+
+        def prepare(previous, actual, sampled):
+            return sender.return_from_position_hold(previous, actual, sampled, self)
+
+        arm.stop(return_to_zero=True, wait=True, position_return_factory=prepare)
+        if sender.return_fallback is not None:
+            print(f'[普通退出] 回零补偿渐退为位置控制：{sender.return_warning}', flush=True)
+        elif sender.return_started is not None:
+            print(f'[普通退出] 回零 J4 重力前馈指令：交接 0.00 Nm，'
+                  f'末帧 {sender.last_sent[1][3]:.2f} Nm', flush=True)
 
     def _gripper_keep_deg(self):
         # 夹爪（J7）目标角：初始化时读取并缓存，之后由 set_gripper_deg() 更新。

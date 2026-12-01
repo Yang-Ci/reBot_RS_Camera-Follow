@@ -90,14 +90,18 @@ class RuntimeResources:
         if self.detector is not None:
             attempt('关闭手部检测器', self.detector.close)
         if self.robot is not None:
+            stop_robot = self.robot.stop
             def hold_robot():
+                nonlocal stop_robot
                 if not self.robot.is_stopping():
                     print('机械臂保持当前位置...')
                     self.robot.hold()
                     time.sleep(0.3)
+                    if self.control_thread is None or not self.control_thread.is_alive():
+                        stop_robot = getattr(self.robot, 'stop_from_position_hold', stop_robot)
             attempt('保持机械臂', hold_robot)
-            print('正在安全回零（约3秒），窗口短暂无响应属正常现象，请勿重复按键...')
-            attempt('机械臂回零失能', self.robot.stop)
+            print('正在回零，窗口短暂无响应属正常现象，请勿重复按键...')
+            attempt('机械臂回零失能', stop_robot)
         if self.phase_telemetry is not None:
             attempt('停止移动阶段状态', self.phase_telemetry.close)
         if self.live_publisher is not None:

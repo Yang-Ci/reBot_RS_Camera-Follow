@@ -282,7 +282,7 @@
   function selectSpeedPreset() {
     if (speedPresets) showMotion(speedPresets[$('robotSpeed').value]);
     $('robotSafetyConfirm').checked = false;
-    $('robotParameterHint').textContent = '切换档位加载预设；修改在下次初始化时生效。已调整速度档的 HOME 速度可能更快。';
+    $('robotParameterHint').textContent = '切换档位加载预设；修改在下次初始化时生效。普通 HOME 速度上限约 28.65°/s，近限位恢复为 4°/s。';
     updateRobotButtons();
   }
   $('robotSpeed').addEventListener('change', selectSpeedPreset);

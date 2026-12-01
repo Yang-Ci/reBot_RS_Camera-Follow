@@ -75,7 +75,7 @@ from robot_follow.runtime.vision import VisionContext, VisionOptions, run_vision
 from robot_follow.control.components import ServoComponents
 from robot_follow.control.gripper import GripperMapper
 from robot_follow.control.servo import ServoContext, ServoSettings, run_servo_loop
-from robot_follow.runtime.cli import parse_args
+from robot_follow.runtime.cli import HOME_SPEED_LIMIT_DEG_S, parse_args
 # Re-export earlier public helpers for existing scripts.
 from robot_follow.control.kinematics import (
     compute_damped_pseudoinverse as compute_damped_pseudoinverse,
@@ -178,8 +178,8 @@ def _run(resources):
         raise ValueError('--gemini2-urdf-pose 仅适用于 --camera gemini336')
     if not np.isfinite(args.home_j34_tolerance) or not 2 <= args.home_j34_tolerance <= 4:
         raise ValueError('--home-j34-tolerance 必须在 2~4° 内')
-    if not np.isfinite(args.home_speed) or not 0 < args.home_speed <= 15:
-        raise ValueError('--home-speed 必须大于 0 且不超过 15°/s')
+    if not np.isfinite(args.home_speed) or not 0 < args.home_speed <= HOME_SPEED_LIMIT_DEG_S:
+        raise ValueError('--home-speed 必须大于 0 且不超过 0.5 rad/s（约 28.65°/s）')
     if args.keep_gripper_position and not args.no_gripper:
         raise ValueError('--keep-gripper-position 需要同时指定 --no-gripper')
     home_joint_pos = np.asarray(HOME_JOINT_POS, dtype=float)
@@ -377,13 +377,19 @@ def _run(resources):
                             j34_tolerance_deg=args.home_j34_tolerance,
                             speed_deg_s=args.home_speed, follow_enabled=follow_enabled),
                 validate_recovery=validate_home_recovery,
-                tcp_kinematics=compute_tcp_fk_and_jacobian)
+                tcp_kinematics=compute_tcp_fk_and_jacobian,
+                cancel_requested=lambda: web_shutdown_requested[0])
             near_limit_home = result.near_limit
             desired_rotation = result.desired_rotation
             if startup_preview is not None and not startup_preview.stop():
                 raise RuntimeError('相机预览线程未能退出，无法安全转交相机')
             startup_preview = None
             resources.startup_preview = None
+        except InterruptedError:
+            if web_shutdown_requested[0]:
+                print('[HOME] 已收到退出请求，进入回零流程', flush=True)
+                return
+            raise
         except BaseException:
             print('[HOME] 初始化失败，保持后安全回零并失能', file=sys.stderr, flush=True)
             raise
