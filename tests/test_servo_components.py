@@ -6,11 +6,25 @@ import numpy as np
 
 from robot_follow.configuration.follow import FollowConfiguration
 from robot_follow.control.components import ServoComponents
+from robot_follow.control.state import ServoState
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class ServoComponentsTests(unittest.TestCase):
+    def test_slow_palm_confirmation_uses_distinct_frames_and_has_a_deadline(self):
+        state = ServoState()
+        self.assertFalse(state.confirm_slow_palm(True, 1, 1., True))
+        self.assertFalse(state.confirm_slow_palm(True, 1, 1.01, True))
+        self.assertFalse(state.confirm_slow_palm(False, 2, 1.03, True))
+        self.assertIsNone(state.slow_palm_seq)
+        self.assertFalse(state.confirm_slow_palm(True, 3, 2., True))
+        self.assertTrue(state.confirm_slow_palm(True, 4, 2.03, True))
+        self.assertFalse(state.confirm_slow_palm(True, 5, 3., True))
+        self.assertTrue(state.confirm_slow_palm(True, 5, 3.041, True))
+        self.assertFalse(state.confirm_slow_palm(True, 6, 4., True))
+        self.assertTrue(state.confirm_slow_palm(False, 6, 4.01, False))
+
     def test_components_capture_config_and_keep_independent_state(self):
         config = FollowConfiguration()
         config.apply_follow_cfg(config.load_follow_cfg(ROOT / 'config/follow.yaml'))

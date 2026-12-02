@@ -73,13 +73,16 @@ class HandPipeline:
         track = self.tracker.update((u, v) if u is not None else None)
         if track is not None:
             track['bridged'] = source == 'lk'
+        now = time.monotonic() if now is None else now
         depth_m = 0.0
         if track is not None and track['lost'] == 0:
-            ui, vi = int(round(track['u'])), int(round(track['v']))
-            if self.gripper_mask is not None:
-                depth_m = self.median_depth(depth_raw, depth_scale, ui, vi,
-                                            allowed_mask=self.gripper_mask.allowed)
-            else:
-                depth_m = self.median_depth(depth_raw, depth_scale, ui, vi)
-        self.depth_gate.update(track, depth_m, self.project, time.time() if now is None else now)
+            # Sample the current image at the current palm. The smoothed pixel
+            # used for projection can still be on the background during a sweep.
+            ui, vi = int(round(u)), int(round(v))
+            depth_m = self.median_depth(
+                depth_raw, depth_scale, ui, vi,
+                allowed_mask=self.gripper_mask.allowed if self.gripper_mask is not None else None,
+                reference_depth=self.depth_gate.sampling_reference(now),
+                max_jump=self.depth_gate.max_jump)
+        self.depth_gate.update(track, depth_m, self.project, now)
         return HandFrame(track, landmarks, detection_finished)

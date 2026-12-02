@@ -18,9 +18,11 @@ class TargetObservation:
     processing_ms: float = 0.0
     hardware_time: bool = False
     visible: bool = False
+    bridged: bool = False
 
     def publish(self, track, *, observed_at, arrived_at, published_at, hardware_time):
         """Publish a valid target or mark it missing; the caller holds the lock."""
+        self.bridged = track is not None and bool(track.get('bridged', False))
         if track is not None and track['lost'] == 0 and track['z3d'] > 0:
             self.position_cam = [track['x3d'], track['y3d'], track['z3d']]
             self.frozen = bool(track.get('z3d_frozen', False))

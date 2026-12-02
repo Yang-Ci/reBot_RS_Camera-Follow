@@ -23,6 +23,7 @@ DIAG_FIELDS = [
     "q_fb_cmd_1", "q_fb_cmd_2", "q_fb_cmd_3", "q_fb_cmd_4", "q_fb_cmd_5",
     "q_fb_cmd_6", "hw_time_used", "error",
     "gripper_cmd_deg", "gripper_closed_deg", "gripper_open_deg",
+    "obs_time", "obs_x", "obs_y", "obs_z", "obs_bridged", "obs_stale",
 ]
 
 

@@ -43,6 +43,15 @@ with patch.object(hand.time, 'monotonic', side_effect=[100.0, 100.0, 99.0, 101.0
     for _ in range(4):
         assert detector.detect(frame) == (None, None, None)
 assert timestamps == [100000, 100001, 100002, 101000], timestamps
+
+# Losing features on one side must not shift the estimated center.
+bridge = hand.LKPalmBridge()
+frame = np.zeros((128, 128, 3), dtype=np.uint8)
+bridge.update(frame, (60, 60))
+translated = bridge._pts + np.float32([4, 2])
+status = np.uint8([0, 1, 1, 0, 1, 1, 0, 1, 1])
+with patch.object(hand.cv2, 'calcOpticalFlowPyrLK', return_value=(translated, status, None)):
+    assert bridge.update(frame, None) == (64., 62., 'lk')
 '''
         env = os.environ.copy()
         env['PYTHONUTF8'] = '1'

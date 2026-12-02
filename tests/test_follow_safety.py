@@ -11,6 +11,7 @@ import numpy as np
 
 from robot_follow.configuration.follow import FollowConfiguration
 from robot_follow.control.components import ServoComponents
+from robot_follow.control.depth_recovery import DepthTargetRecovery
 from robot_follow.control.guards import apply_stationary_joint_hold, pause_runtime_workspace
 from robot_follow.control.servo import ServoContext, ServoSettings, run_servo_loop
 from robot_follow.control.table_safety import feedback_error, limit_downward_velocity
@@ -74,6 +75,79 @@ class TableGuardTests(unittest.TestCase):
             limit_downward_velocity(-.1, float('nan'), .3)
         with self.assertRaises(ValueError):
             limit_downward_velocity(-.1, .3, float('nan'))
+
+
+class DepthRecoveryTests(unittest.TestCase):
+    def test_frozen_jump_followed_by_consistent_fresh_frames_and_blend(self):
+        neutral = np.array([0., 0., .35])
+        gate = DepthTargetRecovery(neutral)
+        old = np.array([-.004, .006, .376])
+        jump = np.array([-.156, .060, .35])
+        new = np.array([-.193, .159, .407])
+        near = old + [.025, .01, .015]
+        gate.apply(old, 1., trusted=True)
+        def tick(target, frozen, seq, now, visible=True):
+            weight = gate.update(target, visible, frozen, seq, now)
+            return gate.apply(target, weight, visible and not frozen and not gate.holding)
+        np.testing.assert_allclose(tick(jump, True, 179, .01), old)
+        tick(new, False, 184, .40)
+        tick(new, False, 184, .41)
+        tick(new, False, 185, .43)
+        self.assertTrue(gate.holding)
+        tick(new, False, 185, .44, visible=False)
+        for seq in range(186, 197):
+            np.testing.assert_allclose(tick(new, False, seq, .47 + (seq - 186) * .03), old)
+            self.assertTrue(gate.holding)
+        tick(near, False, 197, .80)
+        tick(near, False, 198, .83)
+        tick(old + [0., 0., .15], False, 199, .86)  # same xy, incompatible depth
+        tick(near, False, 200, .89)
+        tick(near, False, 200, .90)
+        tick(near, False, 201, .92)
+        self.assertTrue(gate.holding)
+        np.testing.assert_allclose(tick(near, False, 202, .95), old)
+        self.assertFalse(gate.holding)
+        np.testing.assert_allclose(tick(near, False, 203, 1.05), (old + near) / 2)
+        np.testing.assert_allclose(tick(near, False, 204, 1.16), near)
+
+    def test_small_freeze_preserves_tracking_but_far_reacquisition_waits(self):
+        gate = DepthTargetRecovery(np.array([0., 0., .35]))
+        start = np.array([.02, .01, .4])
+        near = start + [.01, -.005, -.05]
+        far = start + [.15, 0., 0.]
+        gate.apply(start, 1., trusted=True)
+        self.assertEqual(gate.update(near, True, True, 2, .01), 1.)
+        self.assertEqual(gate.update(far, True, False, 3, .04), 0.)
+        self.assertTrue(gate.holding)
+        gate.reset()
+        self.assertEqual(gate.update(far, True, False, 4, .07), 1.)
+        gate.reset()
+        self.assertEqual(gate.update(near, True, True, 1, .01), 0.)
+        for seq in (2, 3, 4):
+            gate.update(far, True, False, seq, seq * .03)
+        self.assertFalse(gate.holding)
+
+    def test_recenter_at_desired_depth_resumes_without_chasing_old_target(self):
+        neutral = np.array([0., 0., .35])
+        gate = DepthTargetRecovery(neutral)
+        old = np.array([.18, .10, .40])
+        gate.apply(old, 1., trusted=True)
+        gate.update(neutral, True, True, 1, .01)
+        for seq in (2, 3, 4):
+            gate.update(neutral + [0., 0., .14], True, False, seq, seq * .03)
+        self.assertTrue(gate.holding)
+        nearby = neutral + [-.046, .060, -.007]
+        for seq in (5, 6, 7):
+            gate.update(nearby, True, False, seq, seq * .03, bridged=True)
+        self.assertTrue(gate.holding)
+        for seq in (8, 9, 10):
+            weight = gate.update(nearby, True, False, seq, seq * .03)
+            if seq < 10:
+                self.assertEqual(gate.update(nearby, False, False, seq, seq * .03 + .01,
+                                             waiting_for_frame=True), 0.)
+                self.assertTrue(gate.holding)
+        self.assertFalse(gate.holding)
+        np.testing.assert_allclose(gate.apply(nearby, weight, trusted=True), neutral)
 
 
 class FakeRobot:
@@ -182,6 +256,49 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         self.wait_for(lambda: self.status['active'])
         self.assertTrue(self.control.following)
 
+    def test_frozen_lateral_jump_holds_joints_until_three_fresh_observations(self):
+        rows = []
+        self.context.diag_recorder = types.SimpleNamespace(log=rows.append)
+        self.context.stationary_joint_hold = False
+        self.refresh()
+        self.commands.put(True)
+        self.wait_for(lambda: any(r['following'] for r in rows))
+        start = rows[-1]['target_x']
+
+        def publish(x, frozen):
+            with self.lock:
+                self.observation.position_cam = [x, 0., .35]
+                self.observation.frozen = frozen
+                self.observation.sequence += 1
+                self.observation.observed_at = time.monotonic()
+                seq = self.observation.sequence
+            self.wait_for(lambda: sum(r['seq'] == seq for r in rows) >= 2)
+            return [r for r in rows if r['seq'] == seq]
+
+        for x, frozen in [(-.156, True), (-.17, False), (-.18, False), (-.19, False),
+                          (-.19, False), (.02, False), (.03, False)]:
+            for row in publish(x, frozen):
+                self.assertEqual(row['joint_speed'], 0.)
+                self.assertAlmostEqual(row['target_x'], start)
+                self.assertAlmostEqual(row['obs_x'], x)
+                self.assertIn('深度跳变', row['error'])
+        released = publish(.04, False)[0]
+        self.assertAlmostEqual(released['target_x'], start)
+        self.assertNotIn('深度跳变', released['error'])
+        self.assertTrue(self.control.following)
+
+    def test_table_guard_still_trips_during_depth_recovery(self):
+        self.refresh()
+        self.commands.put(True)
+        self.wait_for(lambda: self.status['active'])
+        with self.lock:
+            self.observation.position_cam = [-.156, .06, .35]
+            self.observation.frozen = True
+            self.observation.sequence += 1
+        self.wait_for(lambda: '深度跳变' in self.status['error'])
+        self.height = .22
+        self.wait_for(lambda: not self.control.following and '桌面' in self.status['error'])
+
     def test_feedback_loss_still_latches_even_when_hand_is_lost(self):
         self.refresh(); self.commands.put(True)
         self.wait_for(lambda: self.status['active'])
@@ -198,6 +315,31 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         self.refresh(); self.commands.put(True)
         self.wait_for(lambda: not self.control.following and '无效' in self.status['error'])
         self.assertFalse(self.robot.commands)
+
+    def test_rejected_camera_sample_never_becomes_a_servo_target(self):
+        rows = []
+        self.context.diag_recorder = types.SimpleNamespace(log=rows.append)
+        # Inspect the KF target before a stationary world anchor can replace it.
+        anchor = mock.patch('robot_follow.control.servo.camera_point_to_world',
+                            return_value=np.zeros(3))
+        anchor.start()
+        self.addCleanup(anchor.stop)
+        self.refresh()
+        self.commands.put(True)
+        self.wait_for(lambda: self.status['active'])
+        with self.lock:
+            self.observation.position_cam = [.41, 0., .35]
+            self.observation.observed_at = time.monotonic()
+            self.observation.sequence += 1
+            rejected = self.observation.sequence
+        self.wait_for(lambda: sum(r['seq'] == rejected for r in rows) >= 2)
+        for r in [row for row in rows if row['seq'] == rejected]:
+            self.assertAlmostEqual(r['obs_x'], .41)
+            self.assertAlmostEqual(r['target_x'], .03)
+        for _ in range(2):
+            self.refresh()
+            self.wait_for(lambda: self.context.servo_state.kf_last_seq == self.observation.sequence)
+        self.assertAlmostEqual(self.context.kf.position()[0], .41)
 
     def test_startup_gesture_may_start_only_before_a_pause(self):
         self.refresh(); self.commands.put('gesture')

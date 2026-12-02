@@ -1,5 +1,6 @@
 """Depth gate regression checks, independent of camera SDKs."""
 import unittest
+from unittest import mock
 
 from robot_follow.perception.depth import DepthGate
 
@@ -49,25 +50,53 @@ class DepthGateTests(unittest.TestCase):
         self.assertFalse(observation['z3d_frozen'])
         self.assertEqual(observation['z3d'], 0.)
 
-    def test_jump_requires_15_frames_and_still_limits_step(self):
+    def test_sustained_background_never_becomes_reference_and_near_palm_recovers(self):
+        self.gate.freeze_seconds = .2
+        for fps in (30, 60, 100):
+            with self.subTest(fps=fps):
+                self.gate.reset_reference()
+                self.gate.depth_filter = mock.Mock(side_effect=lambda depth: depth)
+                self.acquire()
+                for i in range(100):
+                    now = 1.04 + (i + 1) / fps
+                    observation = track()
+                    self.gate.update(observation, 1.35, project, now)
+                    if now - 1.04 <= self.gate.freeze_seconds:
+                        self.assertTrue(observation['z3d_frozen'])
+                    else:
+                        self.assertEqual(observation['z3d'], 0.)
+                self.assertEqual(self.gate.reference, 0.)
+                self.assertEqual(observation['depth_status'], '超出初始距离')
+                self.gate.depth_filter.reset.assert_called_once()
+                for i in range(5):
+                    observation = track()
+                    self.gate.update(observation, .38, project, now + (i + 1) / fps)
+                    self.assertAlmostEqual(observation['z3d'], 0. if i < 4 else .38)
+
+    def test_normal_depth_updates_still_limit_step(self):
         self.acquire()
-        for i in range(14):
-            observation = track()
-            self.gate.update(observation, .7, project, 1.05 + .01 * i)
-            self.assertTrue(observation['z3d_frozen'])
-            self.assertAlmostEqual(self.gate.reference, .4)
         observation = track()
-        self.gate.update(observation, .7, project, 1.20)
+        self.gate.update(observation, .47, project, 1.05)
         self.assertFalse(observation['z3d_frozen'])
         self.assertAlmostEqual(observation['z3d'], .45)
 
+    def test_reacquisition_requires_consecutive_measured_frames(self):
+        observation = track()
+        for i, value in enumerate((.4, .4, .4, .4, 0., .4, .4, .4, .4)):
+            self.gate.update(observation, value, project, 1.0 + i*.03)
+            self.assertEqual(observation['z3d'], 0.)
+        observation['bridged'] = True
+        self.gate.update(observation, .4, project, 1.3)
+        self.assertEqual(observation['z3d'], 0.)
+        self.assertEqual(self.gate.reacquisition, [])
+
     def test_short_loss_retains_reference_long_loss_resets(self):
         self.acquire()
-        self.gate.update(track(lost=2), 0, project, 2.)
+        self.gate.update(track(lost=2), 0, project, 1.10)
         self.assertAlmostEqual(self.gate.reference, .4)
-        self.gate.update(track(lost=30), 0, project, 2.)
+        self.assertEqual(self.gate.sampling_reference(1.5), 0)
+        self.gate.update(track(lost=6), 0, project, 1.5)
         self.assertEqual(self.gate.reference, 0)
-        self.assertEqual(self.gate.rejected_frames, 0)
 
     def test_diagnostics_distinguish_invalid_depth_jump_and_tracking_loss(self):
         observation = track()

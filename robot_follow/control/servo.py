@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import numpy as np
 
 from robot_follow.control.feedback import near_limit_feedback_error, feedback_corrected_joints
+from robot_follow.control.depth_recovery import DepthTargetRecovery
 from robot_follow.control.table_safety import feedback_error, limit_downward_velocity
 from robot_follow.control.state import ServoState
 from robot_follow.runtime.observation import TargetObservation
@@ -175,6 +176,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
     next_deadline = time.monotonic()
     last_loop_time = None
     _zero3 = np.zeros(3)
+    target_desired = np.array([0.0, 0.0, context.desired_depth])
+    depth_recovery = DepthTargetRecovery(target_desired)
     while not context.stop_ctrl.is_set():
         while not context.web_commands.empty():
             requested = context.web_commands.get_nowait()
@@ -205,7 +208,9 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             following = context.control.following
             target_cam = (None if context.observation.position_cam is None
                           else np.array(context.observation.position_cam, dtype=np.float64))
+            observed_target = target_cam
             frozen_meas = context.observation.frozen
+            bridged = context.observation.bridged
             visible = context.observation.visible
             obs_seq = context.observation.sequence
             obs_time = context.observation.observed_at
@@ -225,8 +230,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
 
         # 控制侧独立看门狗：即使视觉线程卡在检测/后处理，也不能让
         # visible 永久停留在 True。保留最后目标供原有有界 coast 使用。
-        if (visible and obs_time > 0.0
-                and t0 - obs_time > settings.target_stale_s):
+        stale_observation = visible and obs_time > 0.0 and t0 - obs_time > settings.target_stale_s
+        if stale_observation:
             visible = False
 
         # Keep the original observation-loss/coasting behavior while still
@@ -248,6 +253,32 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 print(f'\n[安全] {reason}', flush=True)
                 following = False
 
+        recovery_weight = 1.0
+        if following:
+            was_holding = depth_recovery.holding
+            waiting_for_frame = stale_observation and 0.0 <= t0 - pub_time <= settings.target_stale_s
+            recovery_weight = depth_recovery.update(
+                target_cam, visible, frozen_meas, obs_seq, t0,
+                bridged=bridged, waiting_for_frame=waiting_for_frame)
+            if depth_recovery.holding and not was_holding:
+                # The next accepted position starts a new track with zero velocity.
+                context.kf.reset()
+                context.servo_state.kf_last_seq = -1
+                context.servo_state.kf_reject_count = 0
+                context.servo_state.ff_moving = False
+                context.servo_state.ff_exit_count = 0
+                context.servo_state.slow_palm_seq = None
+                context.servo_state.hold_latch = None
+                context.servo_state.hold_world = None
+                context.servo_state.target_vel_f[:] = 0.0
+                context.fast_start.reset()
+                context.slow_follow.reset()
+            if depth_recovery.holding:
+                # Keep running pose/feedback protection even if the hand disappears.
+                target_cam = target_desired.copy()
+        else:
+            depth_recovery.reset()
+
         if not visible:
             context.servo_state.lost_counter += 1
         else:
@@ -256,7 +287,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
         # ── 时间戳卡尔曼：状态保存在最近观测时刻 ─────────────────
         # 新观测按真实观测间隔 update；重复控制周期不再反复修改后验状态。
         # 使用时再按 now-kf_time 外推到现在，避免异步观测的时间错位。
-        new_kf_meas = bool(visible and target_cam is not None
+        new_kf_meas = bool(visible and target_cam is not None and not depth_recovery.holding
                            and not frozen_meas and obs_seq != context.servo_state.kf_last_seq)
         lead_s = 0.0
         if settings.kf_enable:
@@ -332,6 +363,13 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             if frozen_meas:
                 # Original behavior: preserve lateral tracking, suppress stale depth velocity.
                 _kv_raw[2] = 0.0
+            # Repeated servo ticks see the same camera sample until a new frame
+            # arrives. Keep that sample rejected for its entire lifetime.
+            if context.servo_state.kf_reject_count and obs_seq == context.servo_state.kf_last_seq:
+                context.servo_state.kf_rejected_now = True
+                if target_cam is not None:
+                    age = measurement_age(t0, context.servo_state.kf_time, max_age=.25) if visible else 0.
+                    target_cam = context.kf.position() + _kv_raw * age
             # 相机装在手腕上：KF 看到的是“手掌相对相机”的速度，
             # 机械臂自身的运动也会让静止手掌在画面里移动。静止判定
             # 必须使用扣除相机自运动后的手掌速度，否则停手后会形成
@@ -347,7 +385,9 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             compensated_speed_log = _kvn
             _was_moving = context.servo_state.ff_moving
             if context.servo_state.ff_moving:
-                if _kvn < settings.ff_kf_deadband_off:
+                if context.servo_state.confirm_slow_palm(
+                        _kvn < settings.ff_kf_deadband_off, obs_seq, t0,
+                        visible and not frozen_meas and not context.servo_state.kf_rejected_now):
                     context.servo_state.ff_moving = False
                     context.servo_state.ff_exit_count = 0
             elif _kvn > settings.ff_kf_deadband_on:
@@ -377,6 +417,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 context.kf.q_scale = (np.full(3, settings.kf_static_q_scale)
                               if settings.kf_static_q_scale < 1.0
                               else context.axis_q_gate.scales.copy())
+            if not context.servo_state.ff_moving:
+                context.servo_state.slow_palm_seq = None
 
             # 额外快速通道：连续新三维观测同向位移，解除静止锁存。
             # 原速度确认通道保持不变，静止进入条件也不变。
@@ -421,7 +463,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             # 静止时 ff_moving=False 会把前馈整体归零，不会把自运动
             # 注入停手瞬间。
             context.servo_state.target_vel_f = (np.clip(_kv_raw, -settings.ff_max_vel, settings.ff_max_vel)
-                               if context.servo_state.ff_moving else np.zeros(3))
+                               if (context.servo_state.ff_moving and context.servo_state.slow_palm_seq is None
+                                   and not context.servo_state.kf_rejected_now) else np.zeros(3))
 
         # ── 丢失外推：全部按实际 dt 积分/衰减 ─────────────────────
         if visible:
@@ -490,7 +533,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     lead_s = lead_raw_s * context.servo_state.lead_weight_now
                     target_cam = now_target + _kv_raw * lead_s
 
-        if following and target_cam is not None and context.servo_state.lost_counter <= settings.lost_hold_frames:
+        if following and target_cam is not None and (
+                depth_recovery.holding or context.servo_state.lost_counter <= settings.lost_hold_frames):
             try:
                 current_joints = context.robot.get_command_pos()
                 q_cmd_log = current_joints.copy()
@@ -564,7 +608,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                         if np.linalg.norm(held_cam) > 1e-6:
                             target_cam = held_cam
 
-                target_desired = np.array([0.0, 0.0, context.desired_depth])
+                target_cam = depth_recovery.apply(
+                    target_cam, recovery_weight,
+                    trusted=visible and not bridged and not frozen_meas and not depth_recovery.holding
+                    and not context.servo_state.kf_rejected_now)
                 pos_err_cam = target_cam - target_desired
                 pos_err_norm = float(np.linalg.norm(pos_err_cam))
                 if context.servo_state.in_deadband:
@@ -603,9 +650,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 # 静止时保持当前机械臂位姿：不再追世界系掌心点做
                 # “对中/补距离”运动。手掌停住后目标立即冻结，避免
                 # 残余目标漂移或慢慢对中造成肉眼可见的小幅晃动。
-                if context.servo_state.hold_latch is not None:
+                if context.servo_state.hold_latch is not None or context.servo_state.slow_palm_seq is not None:
                     v_cam[:3] = 0.0
 
+                v_cam *= recovery_weight
                 ori_err = compute_orientation_error(tcp_rot, context.desired_rotation)
                 v_cam[:3] = context.max_vel_cart * np.tanh(v_cam[:3] / context.max_vel_cart)
 
@@ -630,6 +678,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                                  if np.linalg.norm(ori_err) > settings.orientation_deadband
                                  else np.zeros(3))
                 angular_world = np.clip(angular_world, -settings.max_vel_angular, settings.max_vel_angular)
+                angular_world *= recovery_weight
 
                 target_reversing = (np.dot(v_cam[:3], context.servo_state.prev_cmd_vel) < 0)
                 if (settings.reversal_fast_response
@@ -704,8 +753,9 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                         np.linalg.norm(ori_err) <= settings.orientation_deadband):
                     joint_vel[:] = 0.0
                 joint_vel = context.apply_stationary_joint_hold(
-                    context.robot, context.stationary_joint_hold,
-                    context.servo_state.hold_latch is not None, context.stationary_joint_hold_active, joint_vel)
+                    context.robot, context.stationary_joint_hold or depth_recovery.holding,
+                    context.servo_state.hold_latch is not None or depth_recovery.holding,
+                    context.stationary_joint_hold_active, joint_vel)
                 if context.stationary_joint_hold_active[0]:
                     context.servo_state.actual_velocity[:] = 0.0
                     context.servo_state.prev_cmd_vel[:] = 0.0
@@ -736,6 +786,9 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 with context.lock:
                     context.control_status["joint_speed"] = float(np.linalg.norm(joint_vel))
                     _status = "贴墙滑动中" if wall_touch else ""
+                    if depth_recovery.holding:
+                        _status = (f"深度跳变，保持中，请将手移回原处或在画面中央约{context.desired_depth * 100:g}厘米处停稳"
+                                   if depth_recovery.reference is not None else "等待连续有效深度帧")
                     if context.servo_state.reach_att < 0.95:
                         _status += ("" if not _status else " ") + \
                             f"伸展衰减x{context.servo_state.reach_att:.2f}"
@@ -768,6 +821,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             context.servo_state.kf_time = 0.0
             context.servo_state.kf_reject_count = 0
             context.servo_state.ff_moving = False
+            context.servo_state.slow_palm_seq = None
             context.servo_state.ff_exit_count = 0
             context.servo_state.hold_latch = None
             context.servo_state.hold_world = None
@@ -832,6 +886,9 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 q_scale_log = np.full(3, float(q_scale_log))
             row = {
                 "host_time": f"{t0:.6f}", "dt_s": f"{dt:.6f}",
+                "obs_time": obs_time if visible else "",
+                "obs_bridged": int(bridged),
+                "obs_stale": int(stale_observation),
                 "seq": obs_seq, "new_obs": int(new_kf_meas),
                 "following": int(following), "visible": int(visible),
                 "frozen": int(frozen_meas), "kf_valid": int(context.kf.initialized),
@@ -873,6 +930,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 "error": status_snapshot.get("error", ""),
             }
             for axis in range(3):
+                row[f"obs_{'xyz'[axis]}"] = observed_target[axis] if visible and observed_target is not None else ""
                 row[f"target_{'xyz'[axis]}"] = target_values[axis]
             if q_cmd_log is None:
                 q_cmd_log = context.robot.get_command_pos()  # 仅读内存，待机时也记录当前指令

@@ -28,7 +28,7 @@ class HandPipelineTests(unittest.TestCase):
                               freeze_seconds=.3, depth_filter=lambda value: value)
         self.pipeline = HandPipeline(detector=self.detector, bridge=self.bridge,
                                      tracker_factory=Tracker, depth_gate=self.gate,
-                                     median_depth=lambda *args: .4,
+                                     median_depth=lambda *args, **kwargs: .4,
                                      project=lambda u, v, z: (u*z, v*z, z))
 
     def test_fresh_detection_accumulates_depth_and_keeps_landmarks(self):
@@ -47,6 +47,34 @@ class HandPipelineTests(unittest.TestCase):
         frame = self.pipeline.process(self.image, None, .001, now=1.)
         self.assertIsNone(frame.landmarks)
         self.assertTrue(frame.track['bridged'])
+
+    def test_depth_comes_from_this_frames_hand_even_if_filtered_pixel_lags(self):
+        from robot_follow.perception.depth_sampling import get_median_depth
+        self.pipeline.median_depth = get_median_depth
+        self.detector.detect.return_value = (140., 120., object())
+        self.bridge.update.return_value = (140., 120., 'det')
+        self.pipeline.tracker.update = lambda _: {'u': 100., 'v': 120., 'lost': 0}
+        depth = np.full((480, 640), 1100, np.uint16)
+        depth[112:129, 132:149] = 350
+        for i in range(5):
+            frame = self.pipeline.process(self.image, depth, .001, now=i*.03)
+        self.assertAlmostEqual(frame.track['z3d'], .35)
+        self.assertEqual(get_median_depth(depth, .001, -12, 120), 0.)
+
+    def test_foreground_depth_survives_background_majority_and_small_window_holes(self):
+        from robot_follow.perception.depth_sampling import get_median_depth
+        self.pipeline.median_depth = get_median_depth
+        self.detector.detect.return_value = (140., 120., object())
+        self.bridge.update.return_value = (140., 120., 'det')
+        depth = np.full((480, 640), 400, np.uint16)
+        for i in range(5):
+            self.pipeline.process(self.image, depth, .001, now=i*.03)
+        depth.fill(1350)
+        depth[119:122, 144:147] = 400
+        self.assertAlmostEqual(get_median_depth(depth, .001, 140, 120), 1.35)
+        frame = self.pipeline.process(self.image, depth, .001, now=.15)
+        self.assertAlmostEqual(frame.track['z3d'], .4)
+        self.assertFalse(frame.track['z3d_frozen'])
 
     def test_infrared_gripper_region_is_excluded(self):
         self.pipeline.infrared = True

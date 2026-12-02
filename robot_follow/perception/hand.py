@@ -123,6 +123,9 @@ class OneEuroFilter:
         self.min_cutoff = float(min_cutoff)   # Hz，越小静止时越稳
         self.beta = float(beta)               # 速度系数，越大高速滞后越小
         self.d_cutoff = float(d_cutoff)       # 速度估计的滤波截止
+        self.reset()
+
+    def reset(self):
         self.x_prev = None
         self.dx_prev = 0.0
         self.t_prev = None
@@ -178,11 +181,13 @@ class LKPalmBridge:
         self.box_half = int(box_half)
         self.max_step_px = float(max_step_px)
         self._prev_gray = None
+        self._center = None
         self._pts = None          # 上一帧 3×3 点阵 (N,1,2) float32
         self._tracked = 0         # 已连续桥接帧数
 
     def reset(self):
         self._prev_gray = None
+        self._center = None
         self._pts = None
         self._tracked = 0
 
@@ -223,9 +228,12 @@ class LKPalmBridge:
                 if good_new.shape[0] >= 5:
                     step = float(np.median(
                         np.linalg.norm(good_new - good_old, axis=1)))
-                    if step <= self.max_step_px:
-                        out_u = float(np.median(good_new[:, 0]))
-                        out_v = float(np.median(good_new[:, 1]))
+                    # Keep the palm center even when points on only one side
+                    # survive. The surviving points' centroid can move on its own.
+                    center = self._center + np.median(good_new - good_old, axis=0)
+                    h, w = gray.shape
+                    if step <= self.max_step_px and 0 <= center[0] < w and 0 <= center[1] < h:
+                        out_u, out_v = map(float, center)
                         src = 'lk'
                         self._tracked += 1
                         self._pts = good_new.reshape(-1, 1, 2).astype(np.float32)
@@ -233,6 +241,7 @@ class LKPalmBridge:
             self._tracked = 0
         if src is None:
             self._pts = None              # 桥接失败：等下次检测重新播种
+        self._center = np.array([out_u, out_v]) if src is not None else None
         self._prev_gray = gray
         return out_u, out_v, src
 

@@ -32,6 +32,8 @@ class ServoState:
     kf_rejected_now: bool = False
     ff_moving: bool = False
     ff_exit_count: int = 0
+    slow_palm_seq: int | None = None
+    slow_palm_since: float = 0.0
     last_joint_speed: float = 0.0
     settled_frames: int = 0
     hold_latch: object | None = None
@@ -42,3 +44,22 @@ class ServoState:
     ff_approach_speed: float = 0.0
     ff_scale_now: float = 0.0
     slow_active: bool = False
+
+    def confirm_slow_palm(self, low, seq, now, valid):
+        """Brake on the first low reading. Confirm on another frame or after 40 ms."""
+        if not valid:
+            pending = self.slow_palm_seq is not None
+            self.slow_palm_seq = None
+            return low or pending
+        if self.slow_palm_seq is None:
+            if low:
+                self.slow_palm_seq = seq
+                self.slow_palm_since = now
+            return False
+        if seq != self.slow_palm_seq:
+            self.slow_palm_seq = None
+            return low
+        if now - self.slow_palm_since >= .040:
+            self.slow_palm_seq = None
+            return True
+        return False
