@@ -537,20 +537,33 @@ def _run(resources):
             print(f"[诊断] 日志初始化失败，不影响控制: {exc}")
             diag_recorder = None
     feedback_sampler = None
-    feedback_hz = 2.0 if near_limit_home else runtime_config.diag_actual_feedback_hz
-    if args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i'):
-        feedback_hz = 5.0
-    if robot is not None and (args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i') or near_limit_home or ((diag_recorder is not None or live_publisher is not None) and feedback_hz > 0.0)):
-        try:
-            feedback_sampler = ActualFeedbackSampler(
-                robot, hz=feedback_hz, paced=(args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i'))).start()
-            resources.feedback_sampler = feedback_sampler
-            print(f"[反馈] 实际关节采样 {feedback_hz:.1f}Hz"
-                  + ('，用于桌面保护' if args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i')
-                     else '，用于近限位保护' if near_limit_home else '（仅诊断）'))
-        except Exception as exc:
-            print(f"[诊断] 实际关节采样启动失败，已禁用: {exc}")
-            feedback_sampler = None
+    feedback_hz = 5.0
+    if robot is not None:
+        cached = False
+        gain = motion.mit_velocity_gain if follow_enabled else 0.0
+        if fcfg.get('feedback_cache') and hasattr(robot, 'get_cached_feedback'):
+            try:
+                direct, _ = robot.get_paced_feedback(stop_ctrl)
+                actual, _, _ = robot.get_cached_feedback()
+                if not np.allclose(actual, direct, rtol=0, atol=np.deg2rad(0.5)):
+                    raise ValueError('缓存角与直接读数偏差超过 0.5°')
+                cached = True
+            except Exception as exc:
+                print(f'[反馈] HOME 缓存核对失败: {exc}', flush=True)
+        arm = getattr(getattr(robot, 'io', None), 'arm', None)
+        if gain and not (cached and callable(getattr(arm, 'set_follow_targets', None))):
+            if fcfg.get('mit_velocity_gain') != 'auto':
+                raise RuntimeError('MIT 速度前馈需要已核对的缓存与支持前馈的控制器')
+            print('[反馈] 高速档 MIT 前馈不可用，使用纯位置控制', flush=True)
+            gain = 0.0
+        if gain:
+            robot.mit_velocity_gain = gain
+        feedback_hz = 100.0 if cached else feedback_hz
+        feedback_sampler = ActualFeedbackSampler(robot, hz=feedback_hz,
+                                                 paced=not cached, cached=cached).start()
+        resources.feedback_sampler = feedback_sampler
+        source = 'SDK 缓存' if cached else '逐轴读取'
+        print(f'[反馈] {source}，目标 {feedback_hz:g} Hz，MIT 前馈比例 {gain:g}', flush=True)
 
 
     if robot is not None:

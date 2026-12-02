@@ -18,6 +18,14 @@ def validate_follow_cfg(cfg):
 
     walk(cfg)
     f = cfg["follow"]
+    gain = f.get('mit_velocity_gain', 0.0)
+    cache = f.get('feedback_cache', False)
+    if type(cache) is not bool:
+        raise ValueError('feedback_cache 须为布尔值')
+    if gain != 'auto' and (type(gain) not in (int, float) or not 0 <= gain <= 0.5):
+        raise ValueError('mit_velocity_gain 须为 auto 或 0~0.50 的数值')
+    if gain != 'auto' and gain and not cache:
+        raise ValueError('MIT 速度前馈需要开启 feedback_cache')
     checks = [
         (0.18 <= f["distance"] <= 0.60, "distance 须在 0.18~0.60m"),
         (0.0 < f["gain"] <= 3.5, "gain 须在 (0, 3.5]"),
