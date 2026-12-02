@@ -216,7 +216,7 @@ class RobotProcess:
                     'exit_code': None if self.process is None else self.process.poll(),
                     'started_at': self.started_at, 'ended_at': self.ended_at, 'log': self.log_path.name if self.log_path else None}
 
-    def start(self, speed='slow', gripper=False, serial=None, motion=None, camera='gemini336', fps=None, stationary_joint_hold=None, home_profile=None):
+    def start(self, speed='medium', gripper=True, serial=None, motion=None, camera='gemini336', fps=None, stationary_joint_hold=None, home_profile=None):
         if home_profile is not None and not isinstance(home_profile, str):
             raise ValueError('HOME 选择无效')
         if speed not in ('slow', 'medium', 'configured') or type(gripper) is not bool:

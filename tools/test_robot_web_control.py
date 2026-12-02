@@ -67,8 +67,9 @@ class RobotProcessTests(unittest.TestCase):
         self.assertEqual(self.robot.camera_frame(), b'jpeg')
         os.utime(self.robot.preview_path, (time.time() - 2,) * 2)
         self.assertIsNone(self.robot.camera_frame())
-        self.assertIn('--keep-gripper-position', process.args)
-        self.assertEqual(process.args[process.args.index('--max-vel') + 1], '0.10')
+        self.assertNotIn('--no-gripper', process.args)
+        self.assertNotIn('--keep-gripper-position', process.args)
+        self.assertEqual(process.args[process.args.index('--max-vel') + 1], '0.25')
         self.assertFalse(self.robot.status()['ready'])
         with self.assertRaises(RuntimeError): self.robot.follow(True)
         self.robot.ready_path.write_text(str(process.pid))
@@ -271,7 +272,7 @@ class HttpSecurityTests(unittest.TestCase):
             self.assertEqual(self.request('http://127.0.0.1:8765', content_type='text/plain')[0], 403)
             start.assert_not_called()
             self.assertEqual(self.request('http://127.0.0.1:8765')[0], 200)
-            start.assert_called_once_with('slow', False)
+            start.assert_called_once_with()
 
     def test_motion_validation_before_start(self):
         with mock.patch.object(self.web.controller, 'start', return_value={'ok': True}) as start:
@@ -283,9 +284,11 @@ class HttpSecurityTests(unittest.TestCase):
                 body = json.dumps({'confirm_home': True, 'motion': motion}).encode()
                 self.assertEqual(self.request('http://127.0.0.1:8765', body=body)[0], 400)
             start.assert_not_called()
-            body = json.dumps({'confirm_home': True, 'speed': 'medium', 'motion': {'gain': 1.9, 'gain_x': 1.9, 'max_vel': .25}}).encode()
+            body = json.dumps({'confirm_home': True, 'speed': 'medium', 'gripper': False,
+                               'motion': {'gain': 1.9, 'gain_x': 1.9, 'max_vel': .25}}).encode()
             self.assertEqual(self.request('http://127.0.0.1:8765', body=body)[0], 200)
             self.assertEqual(start.call_args.kwargs['motion']['max_vel'], .25)
+            self.assertIs(start.call_args.kwargs['gripper'], False)
 
     def test_gravity_requires_explicit_confirmation_and_local_origin(self):
         with mock.patch.object(self.web.controller, 'start_gravity', return_value={'ok': True}) as start:

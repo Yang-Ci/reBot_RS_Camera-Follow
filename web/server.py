@@ -136,7 +136,7 @@ class Handler(SimpleHTTPRequestHandler):
             if path == '/api/robot/start':
                 if body.get('confirm_home') is not True:
                     raise ValueError('请先确认 HOME 路径、工作区和硬件急停')
-                kwargs = {}
+                kwargs = {key: body[key] for key in ('speed', 'gripper') if key in body}
                 if body.get('serial'):
                     kwargs['serial'] = body['serial']
                 if 'camera' in body:
@@ -149,7 +149,7 @@ class Handler(SimpleHTTPRequestHandler):
                     kwargs['home_profile'] = body['home_profile']
                 if 'motion' in body:
                     kwargs['motion'] = validate_motion_settings(body['motion'])
-                result = controller.start(body.get('speed', 'slow'), body.get('gripper', False), **kwargs)
+                result = controller.start(**kwargs)
             elif path == '/api/robot/gravity/start':
                 if body.get('confirm_workspace') is not True:
                     raise ValueError('请先确认工作区、安全支撑与硬件急停')
