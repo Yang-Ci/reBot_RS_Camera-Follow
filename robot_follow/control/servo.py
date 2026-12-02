@@ -782,12 +782,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.servo_state.prev_camera_twist[:] = 0.0
                 context.servo_state.prev_command_joints = current_joints.copy()
 
-                if getattr(context.robot, 'mit_velocity_gain', 0.0):
-                    assist = (visible and not frozen_meas and not depth_recovery.holding
-                              and not context.servo_state.kf_rejected_now)
-                    context.robot.joint_vel_cmd(joint_vel, assist=assist)
-                else:
-                    context.robot.joint_vel_cmd(joint_vel)
+                context.robot.joint_vel_cmd(joint_vel)
                 with context.lock:
                     context.control_status["joint_speed"] = float(np.linalg.norm(joint_vel))
                     _status = "贴墙滑动中" if wall_touch else ""
@@ -894,8 +889,6 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 "obs_time": obs_time if visible else "",
                 "obs_bridged": int(bridged),
                 "obs_stale": int(stale_observation),
-                "fb_source": feedback.get("source", "") if feedback else "",
-                "mit_velocity_gain": getattr(context.robot, "mit_velocity_gain", 0.0),
                 "seq": obs_seq, "new_obs": int(new_kf_meas),
                 "following": int(following), "visible": int(visible),
                 "frozen": int(frozen_meas), "kf_valid": int(context.kf.initialized),

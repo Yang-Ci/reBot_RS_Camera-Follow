@@ -22,9 +22,8 @@ DIAG_FIELDS = [
     "q_act_1", "q_act_2", "q_act_3", "q_act_4", "q_act_5", "q_act_6",
     "q_fb_cmd_1", "q_fb_cmd_2", "q_fb_cmd_3", "q_fb_cmd_4", "q_fb_cmd_5",
     "q_fb_cmd_6", "hw_time_used", "error",
-    "obs_time", "obs_x", "obs_y", "obs_z", "fb_source", "mit_velocity_gain",
     "gripper_cmd_deg", "gripper_closed_deg", "gripper_open_deg",
-    "obs_bridged", "obs_stale",
+    "obs_time", "obs_x", "obs_y", "obs_z", "obs_bridged", "obs_stale",
 ]
 
 
@@ -105,8 +104,7 @@ def feedback_age_ms(snapshot, now, hz):
         rate = float(hz)
         finished = float(snapshot["time"])
         age_s = float(now) - finished
-        max_rate = 100.0 if snapshot.get("source") == "cache" else 20.0
-        if (not 0.0 < rate <= max_rate or not math.isfinite(age_s)
+        if (not 0.0 < rate <= 20.0 or not math.isfinite(age_s)
                 or age_s < 0.0 or age_s > max(1.0, 3.0 / rate)):
             return None
         return age_s * 1000.0
@@ -115,17 +113,15 @@ def feedback_age_ms(snapshot, now, hz):
 
 
 class ActualFeedbackSampler:
-    """Sample joint feedback on a worker, either from SDK caches or direct reads."""
+    """独立低频读取实际关节角及对应指令；由调用方决定如何使用样本。"""
 
-    def __init__(self, robot, hz=1.0, max_failures=3, paced=False, cached=False):
-        self.cached = cached
+    def __init__(self, robot, hz=1.0, max_failures=3, paced=False):
         self.robot = robot
         self.paced = bool(paced and callable(getattr(robot, 'get_paced_feedback', None)))
         self.hz = float(hz)
-        max_hz = 100.0 if cached else 20.0
-        if not 0.0 < self.hz <= max_hz:
-            raise ValueError(f"实际关节采样频率须在 (0, {max_hz:g}] Hz")
-        if self.paced and not cached:
+        if not 0.0 < self.hz <= 20.0:
+            raise ValueError("实际关节诊断采样频率须在 (0, 20] Hz")
+        if self.paced:
             self.hz = min(self.hz, 5.0)
         self.period_s = 1.0 / self.hz
         self.max_failures = max(1, int(max_failures))
@@ -147,9 +143,7 @@ class ActualFeedbackSampler:
         """读取实际角后立即记录内存指令角，供同点跟踪误差分析。"""
         started = time.monotonic()
         try:
-            if self.cached:
-                actual, command, stamp = self.robot.get_cached_feedback()
-            elif self.paced:
+            if self.paced:
                 actual, command = self.robot.get_paced_feedback(self._stop)
             else:
                 actual = self.robot.get_current_pos()
@@ -158,16 +152,15 @@ class ActualFeedbackSampler:
             read_ms = (finished - started) * 1000.0
             # 同步读持有与电机下发相同的锁。高频读取耗时过高时立即
             # 永久回退，避免持续挤占控制通信；不影响近限位 2Hz 保护。
-            if not self.cached and not self.paced and self.hz > 2.0 and read_ms > 10.0:
+            if not self.paced and self.hz > 2.0 and read_ms > 10.0:
                 self.hz = 1.0
                 self.period_s = 1.0
                 print(f"[反馈] 同步读取耗时 {read_ms:.1f}ms，已回退到 1Hz", flush=True)
             actual = self._validated(actual)
             command = self._validated(command)
             snapshot = {
-                "time": stamp if self.cached else finished, "read_ms": read_ms, "rate_hz": self.hz,
+                "time": finished, "read_ms": read_ms, "rate_hz": self.hz,
                 "actual": actual, "command": command,
-                "source": "cache" if self.cached else "direct",
             }
             with self._lock:
                 self._snapshot = snapshot
@@ -181,7 +174,7 @@ class ActualFeedbackSampler:
                 self.failures += 1
                 self.last_error = str(exc)
                 failures = self.failures
-            if not self.cached and failures >= self.max_failures:
+            if failures >= self.max_failures:
                 self._stop.set()  # 连续故障后永久停用诊断，不影响伺服线程
             return False
 
@@ -196,8 +189,6 @@ class ActualFeedbackSampler:
     def snapshot(self):
         with self._lock:
             if self._snapshot is None:
-                return None
-            if self.cached and time.monotonic() - self._snapshot["time"] > 0.040:
                 return None
             return dict(self._snapshot)
 

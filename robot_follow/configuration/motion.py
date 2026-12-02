@@ -11,7 +11,6 @@ class MotionOptions:
     max_velocity: float
     camera_fps: int
     color_exposure_ms: float
-    mit_velocity_gain: float = 0.0
 
 
 def resolve_motion_options(args, follow: dict) -> MotionOptions:
@@ -42,9 +41,4 @@ def resolve_motion_options(args, follow: dict) -> MotionOptions:
     exposure = (float(args.color_exposure) if args.color_exposure is not None
                 else 0.0 if args.camera in ('d435i', 'gemini305', 'gemini336')
                 else float(follow.get('color_exposure_ms', 0.0)))
-    mit_gain = follow.get('mit_velocity_gain', 0.0)
-    if mit_gain == 'auto':
-        tested_profile = args.camera == 'gemini305' and max_velocity == 0.70
-        mit_gain = 0.15 if tested_profile and follow.get('feedback_cache', False) else 0.0
-    return MotionOptions(depth, tuple(float(value) for value in gains), max_velocity, fps,
-                         exposure, float(mit_gain))
+    return MotionOptions(depth, tuple(float(value) for value in gains), max_velocity, fps, exposure)

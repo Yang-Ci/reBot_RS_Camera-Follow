@@ -34,7 +34,6 @@
   manager.onLoad=()=>{if(robot&&!failure)$('modelStatus').textContent='URDF 模型已加载';};
   const armLoader=loader(manager);armLoader.packages={rebotarm_bringup:'/assets'};
   let wristCameraModel = null, wristCameraRequest = 0, selectedCamera = 'gemini336';
-  let gemini305Visual = null;
   function showWristCamera(model) {
     selectedCamera = model;
     const wrist = robot && robot.getObjectByName('gripper_end');
@@ -45,14 +44,6 @@
     const paths = {gemini305:'/model/gemini305_centered.urdf', gemini336:'/model/gemini336_level.urdf', gemini2:'/model/gemini2_level.urdf', d435i:'/model/d435i_level.urdf'};
     camLoader.load(paths[model], c => {
       if (request !== wristCameraRequest) return;
-      if (model === 'gemini305') {
-        const opticalFrame = c.links.camera_color_optical_frame;
-        if (opticalFrame) {
-          opticalFrame.children.filter(child => child.isURDFVisual).forEach(child => { child.visible = false; });
-          if (!gemini305Visual) gemini305Visual = createGemini305Visual(THREE);
-          opticalFrame.add(gemini305Visual);
-        }
-      }
       if (wristCameraModel) wrist.remove(wristCameraModel);
       wristCameraModel = c; wrist.add(c);
     }, undefined, () => { $('modelStatus').textContent = '相机模型加载失败'; });

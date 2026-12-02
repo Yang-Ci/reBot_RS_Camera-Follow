@@ -39,7 +39,7 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
-from typing import Iterator, NamedTuple, Sequence
+from typing import Iterator, Sequence
 
 from motorbridge import Controller, Mode
 
@@ -53,12 +53,6 @@ from .config import (
     ControllerConfig,
     load_config,
 )
-
-
-class _FollowVelocity(NamedTuple):
-    deadline: float
-    rad_s: tuple[float, ...]
-    gain: float
 
 
 class ReBotRSMITController:
@@ -125,7 +119,6 @@ class ReBotRSMITController:
             for _ in self.config.motors
         ]
 
-        self._follow_velocity: _FollowVelocity | None = None
         self._home_waypoints: Iterator[list[float]] | None = None
         self.target_lock = threading.RLock()
         self.io_lock = threading.RLock()
@@ -377,9 +370,6 @@ class ReBotRSMITController:
         while not self.worker_stop_event.is_set():
             try:
                 with self.target_lock:
-                    follow_velocity = self._follow_velocity
-                    if follow_velocity is not None and time.monotonic() >= follow_velocity.deadline:
-                        follow_velocity = None
                     targets = self.target_positions
                     if self._home_waypoints is not None:
                         waypoint = next(self._home_waypoints, None)
@@ -387,7 +377,6 @@ class ReBotRSMITController:
                             self._home_waypoints = None
                         else:
                             targets = waypoint + targets[6:]
-                    velocities = []
                     for index in range(self.motor_count):
                         target = targets[index]
                         command = self.command_positions[index]
@@ -399,31 +388,16 @@ class ReBotRSMITController:
                             * period
                         )
 
-                        requested = 0.0
-                        if follow_velocity is not None and index < 6:
-                            requested = follow_velocity.rad_s[index]
-                            if requested * error > 0.0:
-                                # Spread each visual servo increment over the faster MIT ticks.
-                                max_step = min(max_step, abs(requested) * period)
-
                         step = max(
                             -max_step,
                             min(max_step, error),
                         )
 
                         self.command_positions[index] += step
-                        if follow_velocity is not None:
-                            # Limit assistance to the direction and speed of this ramp step.
-                            velocities.append(follow_velocity.gain * step / period
-                                              if requested * step > 0 else 0.0)
 
                     commands = self.command_positions.copy()
 
-                if follow_velocity is None:
-                    self._send_mit_positions(commands)
-                else:
-                    self._send_mit_positions(commands, follow_velocity=follow_velocity,
-                                             velocities=velocities)
+                self._send_mit_positions(commands)
 
             except Exception as error:
                 self.last_error = error
@@ -457,23 +431,18 @@ class ReBotRSMITController:
         self,
         positions_rad: Sequence[float],
         *,
-        follow_velocity=None,
-        velocities=None,
         lock_timeout: float | None = None,
     ) -> None:
         """Send a set of MIT position commands to all motors.
         向全部电机发送一组 MIT 位置指令。"""
 
         with self._io_lock_guard(lock_timeout):
-            use_velocity = (follow_velocity is not None and not self.shutdown_started
-                            and follow_velocity is self._follow_velocity
-                            and time.monotonic() < follow_velocity.deadline)
             for index, motor in enumerate(self.motors):
                 motor_config = self.config.motors[index]
 
                 motor.send_mit(
                     float(positions_rad[index]),
-                    velocities[index] if use_velocity else 0.0,
+                    0.0,
                     float(motor_config.kp),
                     float(motor_config.kd),
                     0.0,
@@ -528,7 +497,6 @@ class ReBotRSMITController:
             positions.append(math.radians(value))
 
         with self.target_lock:
-            self._follow_velocity = None
             self._home_waypoints = None
             self.target_positions[:] = positions
 
@@ -553,19 +521,6 @@ class ReBotRSMITController:
             yield [a + (b - a) * progress for a, b in zip(start, goal)]
         yield goal
 
-    def set_follow_targets(self, angles_deg, velocity_rad_s, gain):
-        """Set a visual servo target with bounded, expiring J1–J6 velocity assistance."""
-        if not 0 < gain <= 0.5:
-            raise ValueError("MIT velocity gain must be in (0, 0.5]")
-        velocity = tuple(float(v) for v in velocity_rad_s)
-        if len(velocity) != 6 or not all(math.isfinite(v) for v in velocity):
-            raise ValueError("Expected six finite joint velocities")
-        with self.target_lock:
-            if self.shutdown_started:
-                return
-            self.set_joint_angles(angles_deg)
-            self._follow_velocity = _FollowVelocity(time.monotonic() + 0.040, velocity, gain)
-
     def set_joint_angle(
         self,
         joint_id: int,
@@ -588,7 +543,6 @@ class ReBotRSMITController:
             raise ValueError("Invalid angle_deg / angle_deg 无效")
 
         with self.target_lock:
-            self._follow_velocity = None
             if joint_id <= 6:
                 self._home_waypoints = None
             self.target_positions[joint_id - 1] = (

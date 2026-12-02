@@ -291,13 +291,6 @@ class RebotAdapter:
             raise RuntimeError('关节反馈缓存无效或过期')
         return actual, stamp
 
-    def get_cached_feedback(self):
-        actual, stamp = self.read_recent_joint_positions()
-        command = self.get_command_pos()
-        if not np.all(np.isfinite(command)) or time.monotonic() - stamp > 0.040:
-            raise RuntimeError('关节反馈缓存无效或过期')
-        return actual, command, stamp
-
     def get_paced_feedback(self, stop_event):
         """Read each joint separately so the MIT sender can run between reads.
 
@@ -337,7 +330,7 @@ class RebotAdapter:
         return float(self.io.arm.get_command_angles()[6])
 
     # ── 运动指令 ─────────────────────────────────────────────
-    def joint_vel_cmd(self, dq_rad, *, assist=True):
+    def joint_vel_cmd(self, dq_rad):
         """
         对应 Panthera.Joint_Vel(dq)：关节速度指令。
         实现方式：积分成位置目标后下发（50Hz）。
@@ -349,7 +342,6 @@ class RebotAdapter:
         dt = min(max(now - self._last_cmd_time, 1e-3), 3 * CTRL_DT)
         self._last_cmd_time = now
 
-        previous_target = self._q_target
         if dq_rad is not None:
             dq = np.clip(np.asarray(dq_rad, dtype=np.float64),
                          -MAX_JOINT_SPEED, MAX_JOINT_SPEED)
@@ -369,15 +361,7 @@ class RebotAdapter:
 
         q_deg = np.rad2deg(self._q_target).tolist()
         q_deg.append(self._gripper_keep_deg())     # 夹爪保持当前值
-        gain = getattr(self, 'mit_velocity_gain', 0.0)
-        if assist and gain and dq_rad is not None and np.any(dq):
-            # A clipped or recovering axis receives no extra velocity drive.
-            interior = (self._q_target > self.q_min) & (self._q_target < self.q_max)
-            delta = (self._q_target - previous_target) / dt
-            velocity = np.where(interior, delta, 0.0)
-            self.io.arm.set_follow_targets(q_deg, velocity, gain)
-        else:
-            self.io.send_joint_positions_deg(q_deg)
+        self.io.send_joint_positions_deg(q_deg)
 
     def set_joint_speed_cap(self, speed_deg_s):
         """Limit both integration and SDK ramps for every arm joint."""
