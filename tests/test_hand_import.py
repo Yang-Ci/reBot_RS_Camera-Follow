@@ -35,7 +35,7 @@ detector = hand.PalmDetector.__new__(hand.PalmDetector)
 detector._timestamp_ms = 0
 detector.detector = types.SimpleNamespace(
     detect_for_video=lambda image, timestamp: (
-        timestamps.append(timestamp) or types.SimpleNamespace(hand_landmarks=[])))
+        timestamps.append(timestamp) or types.SimpleNamespace(hand_landmarks=[], hand_world_landmarks=[])))
 mp.ImageFormat = types.SimpleNamespace(SRGB=object())
 mp.Image = lambda **kwargs: object()
 frame = np.zeros((2, 2, 3), dtype=np.uint8)

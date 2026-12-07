@@ -1,4 +1,4 @@
-"""A conservative, continuous open-palm gesture for the initial start only."""
+"""A conservative, continuous open-palm gesture for startup and resumption after a verified HOME return."""
 from __future__ import annotations
 
 import math
@@ -32,16 +32,22 @@ def is_open_palm(landmarks, width, height):
 
 
 class OpenPalmStartGate:
-    """Require an unbroken series of fresh detections for three seconds."""
-    def __init__(self, hold_s=3.0, max_gap_s=0.15):
+    """Time fresh open-palm detections within one HOME visit."""
+    def __init__(self, hold_s=2.0, max_gap_s=0.15):
         self.hold_s, self.max_gap_s = hold_s, max_gap_s
+        self.home_arrival = None
         self.reset()
 
     def reset(self):
         self.started = self.last = None
         self.fired = False
 
-    def update(self, now, *, eligible, opened):
+    def update(self, now, *, eligible, opened, home_arrival=None):
+        if home_arrival != self.home_arrival:
+            self.reset()
+            self.home_arrival = home_arrival
+        if home_arrival is not None and now < home_arrival:
+            return False
         if self.fired:
             return False
         if not (eligible and opened and math.isfinite(now)):
@@ -52,7 +58,8 @@ class OpenPalmStartGate:
         if self.started is None:
             self.started = now
         self.last = now
-        if now - self.started >= self.hold_s:
+        duration = self.hold_s if home_arrival is None else 1.0
+        if now - self.started >= duration:
             self.fired = True
             return True
         return False

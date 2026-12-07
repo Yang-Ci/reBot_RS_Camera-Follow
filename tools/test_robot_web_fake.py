@@ -75,7 +75,10 @@ def parent():
                 assert preview.exists(), 'no preview during HOME initialization'
                 assert not ready.exists(), 'preview should begin before HOME completes'
                 assert preview.read_bytes().startswith(b'\xff\xd8')
-                while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                # The dashboard considers the controller ready once the child PID is published.
+                while process.poll() is None and time.monotonic() < deadline:
+                    if ready.exists() and ready.read_text().strip():
+                        break
                     collect()
                     time.sleep(.05)
                 assert ready.exists(), 'fake controller did not become ready'
@@ -106,7 +109,7 @@ def parent():
                     process.wait()
         text = log.read_text()
         assert 'FAKE_SAFE_STOP_OK' in text, text[-2000:]
-        assert '[跟随] HOME 已就绪，等待按 R 或张开手掌 3 秒' in text
+        assert '[跟随] HOME 已就绪，等待按 R 或张开手掌 2 秒' in text
         assert not ready.exists()
         assert not preview.exists()
         generated = list(set((ROOT / 'logs').glob('servo_*.csv')) - existing)

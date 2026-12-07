@@ -34,6 +34,7 @@ class VisionOptions:
     camera_hw_timestamp: bool
     depth_filter_cutoff: float
     depth_filter_beta: float
+    stabilize_preview: bool = False
 
 
 @dataclass
@@ -62,7 +63,9 @@ class VisionContext:
 
 
 def run_vision(context: VisionContext):
-    vision_display = VisionDisplay(context.draw_palm, context.draw_landmarks)
+    record_status = context.hand_pipeline.sample_palm_interior
+    vision_display = VisionDisplay(context.draw_palm, context.draw_landmarks,
+                                   stabilize=context.options.stabilize_preview and not context.options.headless)
     if not context.options.headless:
         cv2.namedWindow('Palm Follow + Grasp', cv2.WINDOW_NORMAL)
         context.resources.close_windows = cv2.destroyAllWindows
@@ -97,6 +100,7 @@ def run_vision(context: VisionContext):
                 raw_timestamp_s, frame_arrival_time)
             _t1 = time.perf_counter()
             if color_image is None:
+                context.gripper_mapper.clear_observation()
                 summary = depth_diagnostics.record(None, frame_arrival_time, no_frame=True)
                 if summary:
                     print(summary, flush=True)
@@ -106,6 +110,9 @@ def run_vision(context: VisionContext):
                 # 不能把最后一次 visible=True 永久留在共享状态中。
                 with context.lock:
                     context.observation.visible = False
+                    if record_status:
+                        context.observation.frame_fields = dict(context.observation.frame_fields,
+                            hand_mode='missing', hand_source='none', depth_source='', depth_status='相机无帧')
                 # 无帧分支（USB 抖动/超时）：必须继续泵 GUI 事件，
                 # 否则 waitKey 长期不执行，窗口被系统判"未响应"（卡死）
                 if not context.options.headless:
@@ -152,17 +159,37 @@ def run_vision(context: VisionContext):
                                     arrived_at=frame_arrival_time,
                                     published_at=target_publish_time,
                                     hardware_time=frame_hw_time)
+                if record_status:
+                    source = 'lk' if context.observation.bridged else 'rgb' if hand_frame.pixel is not None else 'none'
+                    context.observation.record_frame(track, source)
+                    if context.resources.frame_recorder is not None:
+                        u, v = hand_frame.pixel or ('', '')
+                        status = context.control_status
+                        following = context.run_control.following
+                        mode = ('home' if context.run_control.returning_home else
+                                status.get('motion_mode', 'hold') if following else 'paused')
+                        context.resources.frame_recorder.log({
+                            **context.observation.frame_fields, 'obs_time': frame_obs_time, 'u': u, 'v': v,
+                            'depth_center_m': track.get('depth_center_m', '') if track else '',
+                            'depth_raw_m': track.get('depth_raw_m', '') if track else '',
+                            'following': int(following), 'motion_at_capture': 'no_arm' if context.robot is None else mode,
+                            'motion_detail': status.get('error', ''),
+                        })
 
             if context.startup_gate is not None and context.request_start is not None:
+                opened = is_open_palm(landmarks, color_image.shape[1], color_image.shape[0])
                 with context.lock:
+                    arrival = context.run_control.boundary_arrived_at
                     eligible = (context.run_control.gesture_start_allowed
+                                and not context.run_control.returning_home
+                                and not context.run_control.servo_failed
                                 and not context.run_control.following
                                 and context.observation.visible
                                 and not context.observation.frozen)
-                opened = is_open_palm(landmarks, color_image.shape[1], color_image.shape[0])
-                if context.startup_gate.update(frame_obs_time, eligible=eligible, opened=opened):
-                    print('[跟随] 张开手掌已保持 3 秒，请求启动', flush=True)
-                    context.request_start()
+                    if context.startup_gate.update(frame_obs_time, eligible=eligible, opened=opened,
+                                                   home_arrival=arrival):
+                        context.request_start()
+                        print(f'[跟随] 张开手掌已保持 {1 if arrival is not None else 2} 秒，请求启动', flush=True)
 
             # ── 捏合 → 夹爪（与跟随共用同一次检测结果）──
             # 新鲜度门控（log19 修复 + log21 修正）：
@@ -180,16 +207,17 @@ def run_vision(context: VisionContext):
             if (context.options.gripper_enabled and landmarks is not None
                     and pinch_fresh and gripper_allowed):
                 pinch_px, p1, p2 = context.pinch_distance_px(landmarks, color_image.shape)
-                pinch_pts = (p1, p2)
-                context.gripper_mapper.update_target(pinch_px)
+                pinch_pts = (p1, p2) if p1 is not None else None
+                ready = context.gripper_mapper.update_from_hand(pinch_px, landmarks, hand_frame.world_landmarks)
                 with context.lock:
                     arm_moving = context.control_status["joint_speed"] > context.options.move_speed_threshold
-                candidate = context.gripper_mapper.candidate(arm_moving)
+                candidate = context.gripper_mapper.candidate(arm_moving) if ready else None
                 if candidate is not None:
                     if context.robot is not None:
                         context.robot.set_gripper_deg(candidate)
                     context.gripper_mapper.committed(candidate)
-            # 手丢失时：夹爪保持最后一次目标角，不漂移
+            else:
+                context.gripper_mapper.clear_observation()
 
             # Display and logging consume snapshots, never hardware interfaces.
             if time.time() - last_debug_at > 0.5:
@@ -204,6 +232,7 @@ def run_vision(context: VisionContext):
                     fps=fps, track=track, following=debug_following,
                     visible=debug_visible, status=debug_status,
                     pinch_px=context.gripper_mapper.pinch_px, gripper_deg=context.gripper_mapper.last_sent,
+                    pinch_ratio=context.gripper_mapper.pinch_ratio,
                     grab_ms=ms_grab, detect_ms=ms_det, processing_ms=processing_ms,
                     hardware_time=hardware_time, dropped_frames=getattr(cam, 'dropped_frames', 0))))
 
@@ -226,7 +255,8 @@ def run_vision(context: VisionContext):
                     # Explicit start is allowed again after a safety pause.
                     with context.lock:
                         context.run_control.following = (context.options.follow_enabled
-                                                         and not context.run_control.servo_failed)
+                                                         and not context.run_control.servo_failed
+                                                         and not context.run_control.returning_home)
                         context.run_control.gesture_start_allowed = False
                 if key in (ord('g'), ord(' ')):
                     context.pause_tracking()

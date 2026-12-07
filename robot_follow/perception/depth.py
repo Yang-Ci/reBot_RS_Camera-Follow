@@ -1,6 +1,7 @@
 """Stateful depth validation for fresh palm observations."""
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 import math
 
@@ -9,6 +10,8 @@ import numpy as np
 
 REACQUISITION_FRAMES = 5
 REACQUISITION_DEPTH_MARGIN_M = 0.25
+PALM_SUPPORTED_MARGIN_M = 0.50
+PALM_CLUSTER_SPREAD_M = 0.035
 
 
 class DepthGate:
@@ -27,6 +30,7 @@ class DepthGate:
         self.reference_time = 0.0
         self.depth_interrupted = False
         self.reacquisition = []
+        self.palm_jump_samples = deque(maxlen=3)
 
     def reset_reference(self):
         """Discard old-stream history after a camera reconnect or long loss."""
@@ -38,6 +42,7 @@ class DepthGate:
         self.reference_time = 0.0
         self.depth_interrupted = False
         self.reacquisition.clear()
+        self.palm_jump_samples.clear()
 
     def _reference_expired(self, now):
         return (self.reference > 0.0 and self.depth_interrupted
@@ -47,7 +52,7 @@ class DepthGate:
     def sampling_reference(self, now):
         return 0.0 if self._reference_expired(now) else self.reference
 
-    def update(self, track, depth_m, project, now):
+    def update(self, track, depth_m, project, now, *, palm_supported=False):
         """Update track in place; depth is used only for a fresh observation."""
         depth_m = float(depth_m)
         if not math.isfinite(depth_m):
@@ -62,18 +67,38 @@ class DepthGate:
         if track['lost'] != 0:
             self.depth_interrupted = True
             self.reacquisition.clear()
+            self.palm_jump_samples.clear()
             if self._reference_expired(now):
                 self.reset_reference()
             return
 
         if self._reference_expired(now):
             self.reset_reference()
-        if depth_m > 0 and self.reference > 0 and abs(depth_m - self.reference) > self.max_jump:
-            track['depth_status'] = '深度跳变拒绝'
-            depth_m = 0.0
+        distance = abs(depth_m - self.reference)
+        jump = depth_m > 0 and self.reference > 0 and distance > self.max_jump
+        samples = self.palm_jump_samples
+        if (jump and palm_supported and not track.get('bridged', False)
+                and distance <= 2 * self.max_jump
+                and depth_m <= self.desired_depth + PALM_SUPPORTED_MARGIN_M):
+            if samples and now <= samples[-1][0]:
+                samples.clear()
+            samples.append((now, depth_m))
+        else:
+            samples.clear()
+        confirmed = False
+        if jump:
+            if (len(samples) == samples.maxlen and now - samples[0][0] <= .12
+                    and max(d for _, d in samples) - min(d for _, d in samples) <= PALM_CLUSTER_SPREAD_M):
+                depth_m = float(np.median([d for _, d in samples]))
+                confirmed = True
+                track['depth_status'] = '掌内多帧确认'
+            else:
+                track['depth_status'] = '深度跳变拒绝'
+                depth_m = 0.0
 
         if self.reference == 0:
-            if depth_m > self.desired_depth + REACQUISITION_DEPTH_MARGIN_M:
+            margin = PALM_SUPPORTED_MARGIN_M if palm_supported else REACQUISITION_DEPTH_MARGIN_M
+            if depth_m > self.desired_depth + margin:
                 track['depth_status'] = '超出初始距离'
                 depth_m = 0.0
             if depth_m <= 0.0 or track.get('bridged', False):
@@ -93,10 +118,15 @@ class DepthGate:
                     depth_m = 0.0
 
         if depth_m > 0:
-            if self.reference > 0:
+            # Confirmed measurements can lead the filtered reference during motion.
+            # Always bound the projected depth step, including the next filter update.
+            if self.reference > 0 and not confirmed:
                 depth_m = float(np.clip(depth_m, self.reference - self.max_step,
                                         self.reference + self.max_step))
             depth_m = self.depth_filter(depth_m)
+            if self.reference > 0:
+                depth_m = float(np.clip(depth_m, self.reference - self.max_step,
+                                        self.reference + self.max_step))
             self.reference = depth_m
             self.reference_time = now
             self.depth_interrupted = False

@@ -4,7 +4,7 @@ The caller owns the lock: compound updates and snapshots must hold the same
 lock as the servo state. Times use the monotonic clock, in seconds.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -19,6 +19,20 @@ class TargetObservation:
     hardware_time: bool = False
     visible: bool = False
     bridged: bool = False
+
+    frame_id: int = 0
+    frame_fields: dict = field(default_factory=dict)
+
+    def record_frame(self, track, source):
+        """Publish diagnostic fields independently from target validity and sequence."""
+        self.frame_id += 1
+        self.frame_fields = {
+            'frame_id': self.frame_id,
+            'hand_mode': {'rgb': 'detected', 'lk': 'bridged', 'none': 'missing'}[source],
+            'hand_source': source,
+            'depth_status': track.get('depth_status', '') if track else '未检测到手',
+            'depth_source': track.get('depth_source', '') if track else '',
+        }
 
     def publish(self, track, *, observed_at, arrived_at, published_at, hardware_time):
         """Publish a valid target or mark it missing; the caller holds the lock."""

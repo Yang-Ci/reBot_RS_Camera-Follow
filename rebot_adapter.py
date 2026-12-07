@@ -337,7 +337,7 @@ class RebotAdapter:
         return float(self.io.arm.get_command_angles()[6])
 
     # ── 运动指令 ─────────────────────────────────────────────
-    def joint_vel_cmd(self, dq_rad, *, assist=True):
+    def joint_vel_cmd(self, dq_rad):
         """
         对应 Panthera.Joint_Vel(dq)：关节速度指令。
         实现方式：积分成位置目标后下发（50Hz）。
@@ -349,7 +349,6 @@ class RebotAdapter:
         dt = min(max(now - self._last_cmd_time, 1e-3), 3 * CTRL_DT)
         self._last_cmd_time = now
 
-        previous_target = self._q_target
         if dq_rad is not None:
             dq = np.clip(np.asarray(dq_rad, dtype=np.float64),
                          -MAX_JOINT_SPEED, MAX_JOINT_SPEED)
@@ -369,15 +368,7 @@ class RebotAdapter:
 
         q_deg = np.rad2deg(self._q_target).tolist()
         q_deg.append(self._gripper_keep_deg())     # 夹爪保持当前值
-        gain = getattr(self, 'mit_velocity_gain', 0.0)
-        if assist and gain and dq_rad is not None and np.any(dq):
-            # A clipped or recovering axis receives no extra velocity drive.
-            interior = (self._q_target > self.q_min) & (self._q_target < self.q_max)
-            delta = (self._q_target - previous_target) / dt
-            velocity = np.where(interior, delta, 0.0)
-            self.io.arm.set_follow_targets(q_deg, velocity, gain)
-        else:
-            self.io.send_joint_positions_deg(q_deg)
+        self.io.send_joint_positions_deg(q_deg)
 
     def set_joint_speed_cap(self, speed_deg_s):
         """Limit both integration and SDK ramps for every arm joint."""
@@ -403,7 +394,7 @@ class RebotAdapter:
                        allow_limit_recovery=False, actual_tolerance_deg=2.0,
                        require_exact_target=False, raise_on_timeout=False,
                        report_progress=False, actual_target_rad=None,
-                       synchronized_home=False, cancel_requested=None):
+                       synchronized_home=False, cancel_requested=None, read_actual_joints=None):
         """关节目标；示教恢复模式允许超限关节保持原位或向限位内移动。"""
         if self.is_stopping():
             raise RuntimeError('控制器正在停机，拒绝关节运动')
@@ -415,6 +406,7 @@ class RebotAdapter:
             lower = np.minimum(lower, current)
             upper = np.maximum(upper, current)
         if wait:
+            read_actual = self.get_current_pos if read_actual_joints is None else read_actual_joints
             tolerance = np.deg2rad(np.broadcast_to(np.asarray(actual_tolerance_deg, dtype=float), (6,)))
             if not np.all(np.isfinite(tolerance)) or np.any(tolerance <= 0):
                 raise ValueError('到位容差无效')
@@ -452,7 +444,7 @@ class RebotAdapter:
                 actual = None
                 at_target = np.max(np.abs(command - self._q_target)) < command_tolerance
                 if report or at_target:
-                    actual = self.get_current_pos()
+                    actual = read_actual()
                 if report:
                     print(f'[HOME进度] {time.time()-t0:.1f}s '
                           f'指令误差(度)={np.round(np.rad2deg(command-self._q_target), 2).tolist()} '
@@ -465,7 +457,7 @@ class RebotAdapter:
                 time.sleep(0.1)
             if not arrived and raise_on_timeout:
                 command = self.get_command_pos()
-                actual = self.get_current_pos()
+                actual = read_actual()
                 raise TimeoutError(
                     'HOME 等待超时；指令误差(度): '
                     f'{np.round(np.rad2deg(command-self._q_target), 2).tolist()}；'

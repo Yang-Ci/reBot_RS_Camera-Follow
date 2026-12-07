@@ -20,6 +20,7 @@ class RuntimeResources:
         self.stop_event = None
         self.control_thread = None
         self.feedback_sampler = None
+        self.frame_recorder = None
         self.diagnostic_recorder = None
         self.live_publisher = None
         self.phase_telemetry = None
@@ -78,6 +79,10 @@ class RuntimeResources:
         # CAN feedback reads must stop before the arm's return-to-zero sequence.
         if self.feedback_sampler is not None:
             attempt('停止关节反馈', self.feedback_sampler.close)
+        if self.frame_recorder is not None:
+            attempt('关闭逐帧日志', self.frame_recorder.close)
+            if self.frame_recorder.dropped or self.frame_recorder.error:
+                print(f'[视觉日志] 丢弃 {self.frame_recorder.dropped} 行，错误={self.frame_recorder.error}')
         if self.diagnostic_recorder is not None:
             def close_diagnostics():
                 recorder = self.diagnostic_recorder

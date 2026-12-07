@@ -38,11 +38,11 @@ class GestureTests(unittest.TestCase):
         self.assertFalse(is_open_palm(points, 640, 480))
         self.assertFalse(is_open_palm(None, 640, 480))
 
-    def test_three_seconds_of_continuous_fresh_valid_frames(self):
+    def test_two_seconds_of_continuous_fresh_valid_frames(self):
         gate = OpenPalmStartGate()
-        for i in range(30):
+        for i in range(20):
             self.assertFalse(gate.update(i*.1, eligible=True, opened=True))
-        self.assertTrue(gate.update(3., eligible=True, opened=True))
+        self.assertTrue(gate.update(2., eligible=True, opened=True))
         self.assertFalse(gate.update(3.1, eligible=True, opened=True))
         gate.reset()
         for i in range(20):
@@ -50,6 +50,23 @@ class GestureTests(unittest.TestCase):
         self.assertFalse(gate.update(2., eligible=False, opened=True))
         self.assertFalse(gate.update(5., eligible=True, opened=True))
         self.assertFalse(gate.update(5.3, eligible=True, opened=True))
+
+    def test_one_second_restarts_only_after_each_successful_home(self):
+        gate = OpenPalmStartGate()
+        def frame(t, arrival=None, opened=True):
+            return gate.update(t, eligible=True, opened=opened, home_arrival=arrival)
+        for i in range(20):
+            self.assertFalse(frame(i/10))
+        self.assertTrue(frame(2.))
+        for arrival in (8., 17.):
+            self.assertFalse(frame(arrival-.02, arrival))
+            for i in range(9):
+                self.assertFalse(frame(arrival+i/10, arrival))
+            self.assertFalse(frame(arrival+.9, arrival, False))
+            for i in range(10):
+                self.assertFalse(frame(arrival+1+i/10, arrival))
+            self.assertTrue(frame(arrival+2., arrival))
+            self.assertFalse(frame(arrival+2.1, arrival))
 
 
 class TableGuardTests(unittest.TestCase):
@@ -78,6 +95,33 @@ class TableGuardTests(unittest.TestCase):
 
 
 class DepthRecoveryTests(unittest.TestCase):
+    def test_new_position_requires_stable_measured_frames_and_blends_from_neutral(self):
+        neutral = np.array([0., 0., .35])
+        gate = DepthTargetRecovery(neutral, allow_new_position=True)
+        gate.apply(neutral + [.02, 0., 0.], 1., trusted=True)
+        palm = np.array([-.18, .07, .43])
+        gate.update(palm, True, True, 1, .03)
+        for seq in range(2, 8):
+            gate.update(palm + [0., 0., .50], True, False, seq, seq / 30)
+        self.assertTrue(gate.holding)
+        for seq in range(8, 12):
+            gate.update(palm, True, False, seq, seq / 30)
+        gate.update(palm, True, False, 12, .4, bridged=True)
+        for seq in range(13, 17):
+            gate.update(palm, True, False, seq, seq / 30)
+        palm = palm + [.03, 0., 0.]
+        for seq in range(17, 21):
+            for _ in range(3):
+                gate.update(palm, True, False, seq, seq / 30)
+                self.assertTrue(gate.holding)
+        w = gate.update(palm, True, False, 21, .70)
+        self.assertFalse(gate.holding)
+        np.testing.assert_allclose(gate.apply(palm, w, True), neutral)
+        w = gate.update(palm, True, False, 24, .80)
+        np.testing.assert_allclose(gate.apply(palm, w, True), (neutral + palm) / 2)
+        w = gate.update(palm, True, False, 28, .93)
+        np.testing.assert_allclose(gate.apply(palm, w, True), palm)
+
     def test_frozen_jump_followed_by_consistent_fresh_frames_and_blend(self):
         neutral = np.array([0., 0., .35])
         gate = DepthTargetRecovery(neutral)
@@ -309,6 +353,26 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         self.refresh(); time.sleep(.03)
         self.assertFalse(self.control.following)
 
+    def test_short_cached_feedback_gap_holds_then_recovers_and_long_gap_latches(self):
+        snapshot = self.feedback.snapshot
+        def cached_snapshot():
+            sample = snapshot()
+            return {**sample, 'source': 'cache'} if sample else None
+        self.feedback.snapshot = cached_snapshot
+        self.refresh()
+        self.commands.put(True)
+        self.wait_for(lambda: self.status['active'])
+        self.feedback.available = False
+        self.wait_for(lambda: '等待关节反馈' in self.status['error'])
+        self.assertTrue(self.control.following)
+        self.assertFalse(self.status['active'])
+        self.assertEqual(self.status['joint_speed'], 0.)
+        self.feedback.available = True
+        self.refresh()
+        self.wait_for(lambda: self.status['active'])
+        self.feedback.available = False
+        self.wait_for(lambda: not self.control.following and '缺失' in self.status['error'])
+
     def test_invalid_target_never_commands_motion(self):
         with self.lock:
             self.observation.position_cam = [float('nan'), 0., .35]
@@ -348,6 +412,208 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         self.wait_for(lambda: not self.control.following)
         self.refresh(); self.commands.put('gesture')
         time.sleep(.04)
+        self.assertFalse(self.control.following)
+
+    def exercise_boundary(self, move, kinematics=None):
+        self.context.boundary_home_speed = 12.
+        self.context.home_joint_pos = np.array([.2, 0., 0., 0., 0., 0.])
+        self.robot.q_max = -self.robot.q_min
+        self.robot.move_to_joints = mock.Mock(side_effect=move)
+        if kinematics is not None:
+            self.context.compute_tcp_fk_and_jacobian = kinematics
+        with mock.patch('robot_follow.control.servo.horizontal_radial_soft_wall',
+                        side_effect=lambda p, v, r: (v, True)):
+            self.refresh()
+            self.commands.put(True)
+            self.wait_for(lambda: 'HOME' in self.status['error']
+                          and not self.control.returning_home)
+        self.assertFalse(self.control.following)
+        self.assertEqual(self.control.gesture_start_allowed, '已返回 HOME' in self.status['error'])
+
+    def test_outward_braking_uses_feedback_and_leaves_inward_motion_available(self):
+        from robot_follow.control.boundary_home import workspace_braking
+        settings = ServoSettings.from_configuration(FollowConfiguration())
+        cmd, actual = np.array([.20, -.05, .4]), np.array([.20, -.085, .4])
+        scale, reason = workspace_braking(cmd, actual, [0., -.2, 0.], settings)
+        self.assertLess(scale, .5)
+        self.assertEqual(reason, 'Y下限')
+        self.assertEqual(workspace_braking(cmd, actual, [0., .2, 0.], settings), (1., ''))
+        p = np.array([.29, .29, .4])
+        self.assertEqual(workspace_braking(p, p, [.15, .15, 0.], settings)[1], '水平半径')
+
+    def test_wall_returns_to_selected_home_once_and_waits(self):
+        def move(goal, **opts):
+            np.testing.assert_array_equal(goal, self.context.home_joint_pos)
+            self.assertTrue(opts['synchronized_home'])
+            self.assertFalse(opts['cancel_requested']())
+            self.robot.q = goal.copy()
+        self.exercise_boundary(move)
+        self.robot.move_to_joints.assert_called_once()
+        self.assertIn('已返回 HOME', self.status['error'])
+        self.assertIsNotNone(self.control.boundary_arrived_at)
+        self.assertTrue(self.control.gesture_start_allowed)
+
+    def exercise_return_feedback_gap(self, gap_duration, *, cancel=False, drift=False, repeat=False):
+        snapshot = self.feedback.snapshot
+        self.feedback.cached = True
+        blocked_until = 0.
+        held_at_gap = []
+        def read():
+            if time.monotonic() < blocked_until:
+                if cancel and held_at_gap and self.robot.holds > held_at_gap[-1]:
+                    self.commands.put(False)
+                return None
+            return snapshot()
+        self.feedback.snapshot = read
+
+        def move(goal, **options):
+            nonlocal blocked_until
+            if repeat or not held_at_gap:
+                held_at_gap.append(self.robot.holds)
+                blocked_until = time.monotonic() + gap_duration
+                if drift:
+                    self.height = .225
+                if repeat:
+                    options['read_actual_joints']()  # Feedback can expire during arrival confirmation.
+                elif options['cancel_requested']():
+                    raise InterruptedError('取消')
+            else:
+                self.assertGreater(self.robot.holds, held_at_gap[-1])
+                self.assertGreaterEqual(time.monotonic() - blocked_until, .15)
+                self.robot.q = goal.copy()
+        self.exercise_boundary(move)
+
+    def test_return_replans_after_brief_cached_feedback_gap(self):
+        self.exercise_return_feedback_gap(.06)
+        self.assertEqual(self.robot.move_to_joints.call_count, 2)
+        self.assertIn('已返回 HOME', self.status['error'])
+
+    def test_three_cache_gaps_while_held_allow_one_checked_return(self):
+        self.feedback.cached = True
+        snapshot = self.feedback.snapshot
+        calls = 0
+        last_gap = None
+        def read():
+            nonlocal calls, last_gap
+            if self.control.returning_home:
+                calls += 1
+                if calls in (2, 5, 8):
+                    last_gap = time.monotonic()
+                    return None
+            return snapshot()
+        self.feedback.snapshot = read
+        def move(goal, **options):
+            self.assertGreaterEqual(time.monotonic() - last_gap, .15)
+            self.assertFalse(options['cancel_requested']())
+            self.robot.q = goal.copy()
+        self.exercise_boundary(move)
+        self.robot.move_to_joints.assert_called_once()
+        self.assertIn('已返回 HOME', self.status['error'])
+
+    def test_missing_cache_while_held_never_starts_return(self):
+        self.feedback.cached = True
+        snapshot = self.feedback.snapshot
+        self.feedback.snapshot = lambda: None if self.control.returning_home else snapshot()
+        self.exercise_boundary(None)
+        self.robot.move_to_joints.assert_not_called()
+        self.assertIn('150 ms', self.status['error'])
+
+    def exercise_preflight_gap(self, duration, *, shift=False):
+        from robot_follow.control import boundary_home
+        self.feedback.cached = True
+        snapshot = self.feedback.snapshot
+        check = boundary_home.check_return_position
+        gap_start = None
+        planned_from = []
+        def preflight(point, lo, hi, radius, source):
+            nonlocal gap_start
+            check(point, lo, hi, radius, source)
+            if source == '指令预检':
+                planned_from.append(self.robot.q[0])
+            if source == '反馈预检' and gap_start is None:
+                gap_start = time.monotonic()
+        def read():
+            nonlocal shift
+            if gap_start is not None:
+                if time.monotonic() < gap_start + duration:
+                    return None
+                if shift:
+                    self.robot.q[0] = .05
+                    shift = False
+            return snapshot()
+        self.feedback.snapshot = read
+        def move(goal, **opts):
+            self.assertGreaterEqual(time.monotonic() - gap_start, duration + .15)
+            self.assertFalse(opts['cancel_requested']())
+            self.robot.q = goal.copy()
+        with mock.patch.object(boundary_home, 'check_return_position', side_effect=preflight):
+            self.exercise_boundary(move)
+        return planned_from
+
+    def test_preflight_gap_settles_then_dispatches_once(self):
+        self.exercise_preflight_gap(.03)
+        self.robot.move_to_joints.assert_called_once()
+        self.assertIn('已返回 HOME', self.status['error'])
+
+    def test_preflight_gap_checks_path_again_if_arm_drifted(self):
+        starts = self.exercise_preflight_gap(.03, shift=True)
+        self.assertIn(.05, starts)
+        self.robot.move_to_joints.assert_called_once()
+        self.assertIn('已返回 HOME', self.status['error'])
+
+    def test_preflight_gap_without_recovery_never_moves(self):
+        self.exercise_preflight_gap(.25)
+        self.robot.move_to_joints.assert_not_called()
+        self.assertIn('150 ms', self.status['error'])
+
+    def test_return_stays_held_after_persistent_cache_gap(self):
+        self.exercise_return_feedback_gap(.25)
+        self.robot.move_to_joints.assert_called_once()
+        self.assertIn('150 ms', self.status['error'])
+
+    def test_return_repeated_gaps_do_not_restart_indefinitely(self):
+        self.exercise_return_feedback_gap(.01, repeat=True)
+        self.assertEqual(self.robot.move_to_joints.call_count, 3)
+        self.assertIn('重复中断', self.status['error'])
+
+    def test_return_rechecks_floor_after_feedback_recovers(self):
+        self.exercise_return_feedback_gap(.03, drift=True)
+        self.robot.move_to_joints.assert_called_once()
+        self.assertIn('桌面高度', self.status['error'])
+
+    def test_operator_cancellation_wins_during_return(self):
+        self.exercise_return_feedback_gap(.06, cancel=True)
+        self.robot.move_to_joints.assert_called_once()
+        self.assertIn('取消', self.status['error'])
+
+    def test_return_refuses_path_that_dips_below_table(self):
+        def fk(robot, q):
+            height = .21 if .08 < q[0] < .12 else .31
+            return np.array([.1, 0., height]), np.eye(3), np.eye(6)
+        self.exercise_boundary(None, fk)
+        self.robot.move_to_joints.assert_not_called()
+        self.assertIn('路径', self.status['error'])
+
+    def test_pause_interrupts_boundary_return_even_with_a_queued_start(self):
+        def move(goal, **opts):
+            self.commands.put(False)
+            self.commands.put(True)
+            self.assertTrue(opts['cancel_requested']())
+            raise InterruptedError('取消')
+        self.exercise_boundary(move)
+        self.assertIn('取消', self.status['error'])
+
+    def test_downward_request_near_table_starts_home_before_hard_floor(self):
+        self.height = .239
+        self.context.boundary_home_speed = 10.
+        self.robot.q_max = -self.robot.q_min
+        self.robot.move_to_joints = mock.Mock()
+        with mock.patch('robot_follow.control.servo.camera_velocity_to_tcp',
+                        return_value=np.array([0., 0., -.04, 0., 0., 0.])):
+            self.refresh()
+            self.commands.put(True)
+            self.wait_for(lambda: '已返回 HOME' in self.status['error'])
+        self.robot.move_to_joints.assert_called_once()
         self.assertFalse(self.control.following)
 
     def test_floor_boundary_holds_without_joint_command(self):

@@ -97,6 +97,7 @@ class PalmDetector:
         # VIDEO 模式要求严格递增；同一毫秒内的连续帧也需要不同的时间戳。
         self._timestamp_ms = max(self._timestamp_ms + 1, int(time.monotonic() * 1000))
         result = self.detector.detect_for_video(mp_image, self._timestamp_ms)
+        self.world_landmarks = result.hand_world_landmarks[0] if result.hand_world_landmarks else None
 
         if not result.hand_landmarks:
             return None, None, None
@@ -305,6 +306,8 @@ def pinch_distance_px(landmarks, img_shape):
     y1 = landmarks[PINCH_TIP_IDS[0]].y * h
     x2 = landmarks[PINCH_TIP_IDS[1]].x * w
     y2 = landmarks[PINCH_TIP_IDS[1]].y * h
+    if not np.isfinite((x1, y1, x2, y2)).all():
+        return None, None, None
     return float(np.hypot(x2 - x1, y2 - y1)), (int(x1), int(y1)), (int(x2), int(y2))
 
 

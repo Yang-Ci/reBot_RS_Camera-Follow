@@ -2,6 +2,7 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +17,11 @@ np = namespace['np']
 class FreshThenLost(namespace['FakeDetector']):
     def detect(self, image):
         self.i += 1
-        return 320, 240, (object() if self.i <= 12 else None)
+        points = [SimpleNamespace(x=.5, y=.5, z=0.) for _ in range(21)]
+        self.world_landmarks = [SimpleNamespace(x=0., y=0., z=0.) for _ in range(21)]
+        self.world_landmarks[9].y = .08
+        self.world_landmarks[8].z = .08
+        return 320, 240, (points if self.i <= 12 else None)
 
 
 class RecordingRobot(namespace['FakeRobot']):
@@ -49,7 +54,7 @@ class GripperPipelineTests(unittest.TestCase):
             return cfg
         with mock.patch.object(sys, 'argv', ['palm_follow_grasp.py', '--headless']), \
              mock.patch.object(module, 'PalmDetector', RecordingDetector), \
-             mock.patch.object(module, 'pinch_distance_px', return_value=(200., (0, 0), (1, 1))), \
+             mock.patch.object(module, 'pinch_distance_px', return_value=(12., (0, 0), (12, 0))), \
              mock.patch.object(module, 'load_grasp_cfg', side_effect=config), \
              mock.patch.object(sys.modules['rebot_adapter'], 'RebotAdapter', RecordingRobot):
             module.main()

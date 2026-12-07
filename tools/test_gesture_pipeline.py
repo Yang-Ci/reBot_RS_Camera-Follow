@@ -16,7 +16,7 @@ from live_telemetry import LiveTelemetryReceiver
 
 
 class GesturePipelineTests(unittest.TestCase):
-    def test_open_palm_after_home_starts_after_three_seconds(self):
+    def test_open_palm_after_home_starts_after_two_seconds(self):
         source_path = ROOT / 'tools/offline_smoke_test.py'
         source = source_path.read_text().split('# 默认交付配置必须')[0]
         ns = {'__name__': 'gesture_fake', '__file__': str(source_path)}
@@ -35,6 +35,21 @@ class GesturePipelineTests(unittest.TestCase):
             def detect(self, image): return 320, 240, self.points
             def close(self): pass
         module.PalmDetector = OpenDetector
+        # Trigger one soft-wall approach on demand and use the real return and
+        # re-arm state machines with fake motors and uninterrupted open-palm frames.
+        boundary = threading.Event()
+        contexts = []
+        context_class = module.ServoContext
+        def setup_context(**kwargs):
+            kwargs['boundary_home_speed'] = 12.
+            ctx = context_class(**kwargs)
+            contexts.append(ctx)
+            return ctx
+        def brake(*_):
+            if boundary.is_set():
+                boundary.clear()
+                return 0., 'X上限'
+            return 1., ''
         receiver = LiveTelemetryReceiver('gesture-test')
         self.addCleanup(receiver.close)
         handlers, errors = {}, []
@@ -48,6 +63,8 @@ class GesturePipelineTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env), mock.patch.object(sys, 'argv', ['palm_follow_grasp.py', '--headless', '--web-control']), \
              mock.patch.object(module.signal, 'SIGUSR1', 1001, create=True), \
              mock.patch.object(module.signal, 'SIGUSR2', 1002, create=True), \
+             mock.patch.object(module, 'ServoContext', side_effect=setup_context), \
+             mock.patch('robot_follow.control.servo.workspace_braking', side_effect=brake), \
              mock.patch.object(module.signal, 'signal', side_effect=install):
             thread = threading.Thread(target=run, daemon=True); thread.start()
             visible_at = started_at = None
@@ -65,7 +82,23 @@ class GesturePipelineTests(unittest.TestCase):
                     time.sleep(.02)
                 self.assertIsNotNone(visible_at, errors)
                 self.assertIsNotNone(started_at, errors)
-                self.assertGreaterEqual(started_at - visible_at, 2.8)
+                self.assertGreaterEqual(started_at - visible_at, 1.8)
+                self.assertLess(started_at - visible_at, 2.6)
+                boundary.set()
+                deadline = time.monotonic() + 6
+                ctx = contexts[0]
+                while time.monotonic() < deadline:
+                    with ctx.lock:
+                        arrival = ctx.control.boundary_arrived_at
+                        resumed = ctx.control.following
+                    if arrival is not None and resumed:
+                        break
+                    time.sleep(.01)
+                self.assertIsNotNone(arrival, ctx.control_status)
+                self.assertTrue(resumed, ctx.control_status)
+                delay = time.monotonic() - arrival
+                self.assertGreaterEqual(delay, 1.)
+                self.assertLess(delay, 1.6)
             finally:
                 if signal.SIGINT in handlers: handlers[signal.SIGINT](None, None)
                 thread.join(timeout=10)

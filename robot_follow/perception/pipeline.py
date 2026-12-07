@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import cv2
+import numpy as np
 
-from robot_follow.perception.depth import DepthGate
+from robot_follow.perception.depth import DepthGate, PALM_CLUSTER_SPREAD_M, REACQUISITION_DEPTH_MARGIN_M
 from robot_follow.perception.ir_filter import in_ir_gripper_region, ir_gripper_detection
 from robot_follow.perception.gripper_mask import GripperMask
 
@@ -17,6 +18,8 @@ class HandFrame:
     track: dict | None
     landmarks: Any
     detection_finished: float
+    pixel: tuple | None = None
+    world_landmarks: Any = None
 
 
 class HandPipeline:
@@ -24,7 +27,8 @@ class HandPipeline:
 
     def __init__(self, *, detector, bridge, tracker_factory: Callable,
                  depth_gate: DepthGate, median_depth: Callable, project: Callable,
-                 infrared: bool = False, mask_rgb_gripper: bool = False):
+                 infrared: bool = False, mask_rgb_gripper: bool = False,
+                 sample_palm_interior: bool = False):
         self.detector = detector
         self.bridge = bridge
         self.tracker_factory = tracker_factory
@@ -35,6 +39,57 @@ class HandPipeline:
         self.infrared = infrared
         self.mask_rgb_gripper = mask_rgb_gripper
         self.gripper_mask = None
+        self.sample_palm_interior = sample_palm_interior
+
+    def _interior_depth(self, depth, scale, landmarks, shape):
+        """Confirm a depth cluster at distinct points inside a detected palm."""
+        if depth is None or depth.shape != tuple(shape):
+            return 0.0
+        h, w = shape
+        pixels = np.array([(landmarks[i].x * w, landmarks[i].y * h)
+                           for i in (0, 5, 9, 17)])
+        if not np.isfinite(pixels).all():
+            return 0.0
+        hull = cv2.convexHull(pixels.astype(np.float32))
+        wrist, index, middle, pinky = pixels
+        # Interpolate inside the palm instead of clamping off-screen points to its edge.
+        knuckles = np.array([middle, .75 * index + .25 * middle, .75 * pinky + .25 * middle])
+        samples = []
+        for fraction in (.50, .80, .30):
+            centers = np.rint(wrist + fraction * (knuckles - wrist)).astype(int)
+            for u, v in centers:
+                if not (2 <= u < w-2 and 2 <= v < h-2):
+                    continue
+                if cv2.pointPolygonTest(hull, (float(u), float(v)), True) < 2.83:
+                    continue  # A full 5x5 window must fit inside the landmark hull.
+                if any(abs(u-x) <= 4 and abs(v-y) <= 4 for x, y, _ in samples):
+                    continue
+                window = depth[v-2:v+3, u-2:u+3]
+                mask = (self.gripper_mask.allowed[v-2:v+3, u-2:u+3]
+                        if self.gripper_mask is not None else None)
+                value = self.median_depth(window, scale, 2, 2, patch=2, allowed_mask=mask)
+                if value <= 0:
+                    continue
+                agreement = np.abs(window * scale - value) <= PALM_CLUSTER_SPREAD_M
+                if mask is not None:
+                    agreement &= mask != 0
+                if np.count_nonzero(agreement) >= 9:
+                    samples.append((u, v, value))
+
+        if len(samples) < 2:
+            return 0.0
+        # With pinhole deprojection the reconstructed palm width scales with depth.
+        width_at_one_m = np.linalg.norm(np.asarray(self.project(*index, 1.0))
+                                        - np.asarray(self.project(*pinky, 1.0)))
+        values = sorted(z for _, _, z in samples if .025 <= z * width_at_one_m <= .12)
+        for near in values:
+            cluster = [z for z in values if near <= z <= near + PALM_CLUSTER_SPREAD_M]
+            if len(cluster) < 2:
+                continue
+            z = float(np.median(cluster))
+            # A nearer plausible surface and a competing majority are ambiguous.
+            return z if 2 * len(cluster) > len(values) else 0.0
+        return 0.0
 
     def reset(self, depth_filter: Callable[[float], float]) -> None:
         """Discard camera-specific tracking and filtering history after reconnect."""
@@ -75,14 +130,28 @@ class HandPipeline:
             track['bridged'] = source == 'lk'
         now = time.monotonic() if now is None else now
         depth_m = 0.0
+        center_depth = 0.0
+        palm_supported = False
         if track is not None and track['lost'] == 0:
             # Sample the current image at the current palm. The smoothed pixel
             # used for projection can still be on the background during a sweep.
             ui, vi = int(round(u)), int(round(v))
+            reference = self.depth_gate.sampling_reference(now)
             depth_m = self.median_depth(
                 depth_raw, depth_scale, ui, vi,
                 allowed_mask=self.gripper_mask.allowed if self.gripper_mask is not None else None,
-                reference_depth=self.depth_gate.sampling_reference(now),
+                reference_depth=reference,
                 max_jump=self.depth_gate.max_jump)
-        self.depth_gate.update(track, depth_m, self.project, now)
-        return HandFrame(track, landmarks, detection_finished)
+            center_depth = depth_m
+            if self.sample_palm_interior and landmarks is not None and (
+                    depth_m <= 0 or (reference > 0 and abs(depth_m - reference) > self.depth_gate.max_jump)
+                    or (reference == 0 and depth_m > self.depth_gate.desired_depth + REACQUISITION_DEPTH_MARGIN_M)):
+                supported = self._interior_depth(depth_raw, depth_scale, landmarks, color_image.shape[:2])
+                if supported > 0:
+                    depth_m, palm_supported = supported, True
+        self.depth_gate.update(track, depth_m, self.project, now, palm_supported=palm_supported)
+        if track is not None:
+            track['depth_center_m'] = center_depth
+            track['depth_source'] = 'palm_interior' if palm_supported else 'center' if center_depth > 0 else ''
+        world = getattr(self.detector, 'world_landmarks', None) if landmarks is not None else None
+        return HandFrame(track, landmarks, detection_finished, (u, v) if u is not None else None, world)

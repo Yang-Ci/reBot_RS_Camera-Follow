@@ -36,6 +36,7 @@
 
 import copy
 import os
+from pathlib import Path
 import sys
 import json
 import time
@@ -85,7 +86,7 @@ from robot_follow.control.kinematics import (
     skew, camera_velocity_to_tcp as camera_velocity_to_tcp)
 
 from robot_follow.control.timing import CameraTimestampCalibrator
-from robot_follow.runtime.diagnostics import DiagnosticRecorder, ActualFeedbackSampler
+from robot_follow.runtime.diagnostics import HAND_FRAME_FIELDS, DiagnosticRecorder, ActualFeedbackSampler
 from palm_detection import (PalmDetector, PalmTracker, OneEuroFilter,
                             LKPalmBridge,
                             get_median_depth, pixel_to_3d,
@@ -132,8 +133,9 @@ def load_camera_follow_cfg(camera, explicit_path, config_dir):
         print(f'[配置] Gemini 336 静止稳定参数: {profile_path}', flush=True)
     if camera == 'gemini305' and explicit_path is None:
         cfg['follow'].update({'gain': 1.5, 'gain_x': 1.5, 'max_vel': 0.10,
+                              'position_deadband': 0.03, 'deadband_hysteresis': 5 / 3,
                               'stationary_joint_hold': True})
-        print('[配置] Gemini 305 默认跟随参数（默认 30 FPS、自动曝光）', flush=True)
+        print('[配置] Gemini 305 默认跟随参数（默认 60 FPS、自动曝光）', flush=True)
     return cfg
 
 
@@ -165,7 +167,7 @@ def _run(resources):
     args = parse_args()
     resources.web_control = args.web_control
     if args.web_auto_follow:
-        raise ValueError('--web-auto-follow 已停用：HOME 后请按 R 或张开手掌 3 秒')
+        raise ValueError('--web-auto-follow 已停用：HOME 后请按 R 或张开手掌 2 秒')
     web_shutdown_requested = [False]
     def request_web_shutdown(_sig, _frame):
         web_shutdown_requested[0] = True
@@ -299,7 +301,7 @@ def _run(resources):
     # 捏合像素阈值按 640 宽标定（grasp.yaml 中 closed_px/open_px）；
     # 相机实际分辨率不同时（如 60fps 模式下 1280x720）按比例自动换算
     pinch_scale = cam.width / 640.0 if cam.width != 640 else 1.0
-    if pinch_scale != 1.0:
+    if gripper_settings.palm_ratio_range is None and pinch_scale != 1.0:
         pinch_closed_px *= pinch_scale
         pinch_open_px *= pinch_scale
         print(f"[配置] 相机宽度 {cam.width}px，捏合阈值自动 x{pinch_scale:.2f}: "
@@ -328,7 +330,7 @@ def _run(resources):
     if args.web_control and os.environ.get('REBOT_WEB_PREVIEW_PATH'):
         try:
             from web_camera_preview import CameraPreviewWriter, StartupCameraPreview
-            preview_writer = CameraPreviewWriter(os.environ['REBOT_WEB_PREVIEW_PATH'])
+            preview_writer = CameraPreviewWriter(os.environ['REBOT_WEB_PREVIEW_PATH'], stabilize=args.camera == 'gemini305')
             resources.preview_writer = preview_writer
             startup_preview = StartupCameraPreview(cam, preview_writer)
             resources.startup_preview = startup_preview
@@ -425,14 +427,15 @@ def _run(resources):
         closed_deg=gripper_closed_deg, open_deg=gripper_open_deg,
         initial_deg=smoothed_gripper_deg, filter_mode=pinch_filter_mode,
         smoothing=grasp_smoothing, deadband=grasp_deadband,
-        hold_while_moving=hold_while_moving, euro_filter=pinch_oe)
+        hold_while_moving=hold_while_moving, euro_filter=pinch_oe,
+        palm_ratio_range=gripper_settings.palm_ratio_range)
 
     # ── 共享状态 ────────────────────────────────────────────
     lock = threading.Lock()
     observation = TargetObservation()  # 访问由 lock 保护
     run_control = RunControl(following=False)
     if follow_enabled:
-        print('[跟随] HOME 已就绪，等待按 R 或张开手掌 3 秒', flush=True)
+        print('[跟随] HOME 已就绪，等待按 R 或张开手掌 2 秒', flush=True)
     control_status = {"joint_speed": 0.0, "error": "", "active": False}
 
     if follow_enabled:
@@ -456,8 +459,12 @@ def _run(resources):
                   f"(≤{runtime_config.static_vel_hold_speed:.3f}m/s, "
                   f"{runtime_config.static_vel_hold_delay_s:.3f}s)")
     if grasp_on or (grasp_cfg["gripper"]["enabled"] and args.no_arm):
-        print(f"夹爪映射: 捏合 {pinch_closed_px:.0f}px → {gripper_closed_deg:.1f}° | "
-              f"张开 {pinch_open_px:.0f}px → {gripper_open_deg:.1f}°"
+        if gripper_settings.palm_ratio_range:
+            lo, hi = gripper_settings.palm_ratio_range
+            inputs = f"指尖距离 / 掌长 {lo:g}–{hi:g}（3 帧中值）"
+        else:
+            inputs = f"指尖距离 {pinch_closed_px:.0f}–{pinch_open_px:.0f}px"
+        print(f"夹爪映射: {inputs} → {gripper_closed_deg:.1f}–{gripper_open_deg:.1f}°"
               f"  滤波={pinch_filter_mode}"
               + ("  [手臂运动时冻结]" if hold_while_moving else ""))
     print("操作: R 开始跟随 | g/空格 暂停跟随 | q/Esc/Ctrl+C 退出并安全回零")
@@ -471,6 +478,8 @@ def _run(resources):
         with lock:
             run_control.following = False
             run_control.gesture_start_allowed = False
+            if run_control.returning_home:
+                run_control.cancel_home.set()
         print("\n[跟随] 暂停（保持当前位置）")
 
     def on_press(key):
@@ -478,7 +487,7 @@ def _run(resources):
             if key.char in ('r', 'R'):
                 if follow_enabled:
                     with lock:
-                        run_control.following = not run_control.servo_failed
+                        run_control.following = not (run_control.servo_failed or run_control.returning_home)
                         run_control.gesture_start_allowed = False
             elif key.char == 'g':
                 pause_tracking()
@@ -518,11 +527,21 @@ def _run(resources):
     hand_pipeline = HandPipeline(
         detector=detector, bridge=lk_bridge, tracker_factory=PalmTracker,
         depth_gate=depth_gate, median_depth=get_median_depth,
+        sample_palm_interior=(args.camera == "gemini305"),
         project=project_pixel, infrared=ir_image)
     ctrl_thread = None
     timestamp_calibrator = CameraTimestampCalibrator(
         max_transport_s=runtime_config.camera_hw_max_transport_s)
     diag_recorder = None
+    if args.camera == 'gemini305' and runtime_config.diag_enable:
+        try:
+            directory = Path(__file__).resolve().parent / 'logs'
+            directory.mkdir(exist_ok=True)
+            frame_path = directory / f"hand_{datetime.now():%Y%m%d_%H%M%S_%f}_{os.getpid()}.csv"
+            resources.frame_recorder = DiagnosticRecorder(frame_path, fields=HAND_FRAME_FIELDS).start()
+            print(f'[视觉日志] {frame_path}', flush=True)
+        except OSError as exc:
+            print(f'[视觉日志] 无法写入逐帧记录：{exc}', flush=True)
     if runtime_config.diag_enable and robot is not None:
         log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
         os.makedirs(log_dir, exist_ok=True)
@@ -537,33 +556,30 @@ def _run(resources):
             print(f"[诊断] 日志初始化失败，不影响控制: {exc}")
             diag_recorder = None
     feedback_sampler = None
-    feedback_hz = 5.0
-    if robot is not None:
+    feedback_hz = 2.0 if near_limit_home else runtime_config.diag_actual_feedback_hz
+    if args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i'):
+        feedback_hz = 5.0
+    if robot is not None and (args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i') or near_limit_home or ((diag_recorder is not None or live_publisher is not None) and feedback_hz > 0.0)):
         cached = False
-        gain = motion.mit_velocity_gain if follow_enabled else 0.0
-        if fcfg.get('feedback_cache') and hasattr(robot, 'get_cached_feedback'):
+        if args.camera == 'gemini305' and not near_limit_home and hasattr(robot, 'get_cached_feedback'):
             try:
                 direct, _ = robot.get_paced_feedback(stop_ctrl)
                 actual, _, _ = robot.get_cached_feedback()
-                if not np.allclose(actual, direct, rtol=0, atol=np.deg2rad(0.5)):
+                if not np.allclose(actual, direct, rtol=0., atol=np.deg2rad(.5)):
                     raise ValueError('缓存角与直接读数偏差超过 0.5°')
                 cached = True
+                feedback_hz = 100.0
             except Exception as exc:
-                print(f'[反馈] HOME 缓存核对失败: {exc}', flush=True)
-        arm = getattr(getattr(robot, 'io', None), 'arm', None)
-        if gain and not (cached and callable(getattr(arm, 'set_follow_targets', None))):
-            if fcfg.get('mit_velocity_gain') != 'auto':
-                raise RuntimeError('MIT 速度前馈需要已核对的缓存与支持前馈的控制器')
-            print('[反馈] 高速档 MIT 前馈不可用，使用纯位置控制', flush=True)
-            gain = 0.0
-        if gain:
-            robot.mit_velocity_gain = gain
-        feedback_hz = 100.0 if cached else feedback_hz
-        feedback_sampler = ActualFeedbackSampler(robot, hz=feedback_hz,
-                                                 paced=not cached, cached=cached).start()
-        resources.feedback_sampler = feedback_sampler
-        source = 'SDK 缓存' if cached else '逐轴读取'
-        print(f'[反馈] {source}，目标 {feedback_hz:g} Hz，MIT 前馈比例 {gain:g}', flush=True)
+                print(f'[反馈] HOME 缓存核对失败，使用 5 Hz 逐轴反馈：{exc}', flush=True)
+        try:
+            paced = not cached and args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i')
+            feedback_sampler = ActualFeedbackSampler(robot, hz=feedback_hz, cached=cached, paced=paced).start()
+            resources.feedback_sampler = feedback_sampler
+            source = 'SDK 缓存' if cached else '逐轴读取' if paced else '直接读取'
+            print(f'[反馈] {source}，目标 {feedback_hz:g} Hz', flush=True)
+        except Exception as exc:
+            print(f"[诊断] 实际关节采样启动失败，已禁用: {exc}")
+            feedback_sampler = None
 
 
     if robot is not None:
@@ -602,6 +618,11 @@ def _run(resources):
             apply_stationary_joint_hold=apply_stationary_joint_hold,
             table_safety_enabled=(args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i')),
             gripper_bounds=(gripper_closed_deg, gripper_open_deg),
+            allow_new_palm_position=(args.camera == "gemini305"),
+            stabilize_palm=(args.camera == "gemini305"),
+            boundary_home_speed=min(args.home_speed, 15.) if args.camera == 'gemini305' else 0.,
+            home_j34_tolerance=args.home_j34_tolerance,
+            phase_telemetry=resources.phase_telemetry,
         )
         servo_settings = ServoSettings.from_configuration(runtime_config)
         if resources.phase_telemetry is not None:
@@ -625,7 +646,7 @@ def _run(resources):
             move_speed_threshold=move_speed_thresh,
             camera_hw_timestamp=runtime_config.camera_hw_timestamp_enable,
             depth_filter_cutoff=runtime_config.depth_oe_min_cutoff,
-            depth_filter_beta=runtime_config.depth_oe_beta),
+            depth_filter_beta=runtime_config.depth_oe_beta, stabilize_preview=args.camera == 'gemini305'),
         camera_session=camera_session,
         control_status=control_status,
         draw_landmarks=draw_landmarks,

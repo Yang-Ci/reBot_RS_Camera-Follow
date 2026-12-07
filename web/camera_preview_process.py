@@ -56,7 +56,7 @@ def main():
                 raise ValueError('所选设备不是 Gemini 2')
         else:
             raise ValueError('不支持的相机型号')
-        writer = CameraPreviewWriter(sys.argv[3])
+        writer = CameraPreviewWriter(sys.argv[3], stabilize=model == 'gemini305')
         while not stop.is_set():
             color, depth, scale = camera.get_frames()
             if color is not None:

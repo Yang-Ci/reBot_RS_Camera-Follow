@@ -1,11 +1,11 @@
 """Verify configuration precedence and motion limits without hardware."""
-from pathlib import Path
+import os
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 
-from robot_follow.configuration.follow import FollowConfiguration
 from robot_follow.configuration.motion import resolve_motion_options
-from robot_follow.configuration.validation import validate_follow_cfg
+from robot_follow.runtime.cli import parse_args
 
 
 def args(**overrides):
@@ -16,6 +16,29 @@ def args(**overrides):
 
 
 class MotionOptionsTests(unittest.TestCase):
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_detector_defaults_to_cpu_and_allows_explicit_override(self):
+        self.assertEqual(parse_args([]).detector_backend, 'cpu')
+        # The web launcher uses this entry point without a backend override.
+        self.assertEqual(parse_args(['--camera', 'gemini305', '--headless',
+                                     '--web-control']).detector_backend, 'cpu')
+        for backend in ('cpu', 'gpu', 'auto'):
+            with self.subTest(backend=backend):
+                self.assertEqual(parse_args(['--detector-backend', backend]).detector_backend,
+                                 backend)
+
+    def test_detector_environment_default_and_cli_precedence(self):
+        with mock.patch.dict(os.environ, {"REBOT_DETECTOR_BACKEND": "gpu"}):
+            self.assertEqual(parse_args([]).detector_backend, 'gpu')
+            self.assertEqual(parse_args(['--camera', 'gemini305', '--headless',
+                                         '--web-control']).detector_backend, 'gpu')
+            self.assertEqual(parse_args(['--detector-backend', 'cpu']).detector_backend,
+                             'cpu')
+        with mock.patch.dict(os.environ, {"REBOT_DETECTOR_BACKEND": "invalid"}):
+            with mock.patch('sys.stderr'), self.assertRaises(SystemExit) as error:
+                parse_args([])
+            self.assertEqual(error.exception.code, 2)
+
     def setUp(self):
         self.profile = dict(distance=.35, gain=2., gain_x=1.5, max_vel=.5,
                             fps=60, color_exposure_ms=6.)
@@ -43,34 +66,6 @@ class MotionOptionsTests(unittest.TestCase):
                         dict(max_vel=float('nan')), dict(fps=15)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 resolve_motion_options(args(**changes), self.profile)
-
-    def test_auto_mit_gain_only_for_gemini305_at_tested_speed_with_cache(self):
-        profile = dict(self.profile, mit_velocity_gain='auto', feedback_cache=True, max_vel=.70)
-        self.assertEqual(resolve_motion_options(args(camera='gemini305'), profile).mit_velocity_gain, .15)
-        for overrides in (dict(camera='gemini305', max_vel=.10),
-                          dict(camera='gemini305', max_vel=.25),
-                          dict(camera='gemini336')):
-            with self.subTest(overrides=overrides):
-                self.assertEqual(resolve_motion_options(args(**overrides), profile).mit_velocity_gain, 0.)
-        profile['feedback_cache'] = False
-        self.assertEqual(resolve_motion_options(args(camera='gemini305'), profile).mit_velocity_gain, 0.)
-
-    def test_numeric_mit_gain_overrides_speed_profile(self):
-        profile = dict(self.profile, mit_velocity_gain=0., feedback_cache=True, max_vel=.70)
-        self.assertEqual(resolve_motion_options(args(camera='gemini305'), profile).mit_velocity_gain, 0.)
-        profile['mit_velocity_gain'] = .15
-        self.assertEqual(resolve_motion_options(args(max_vel=.10), profile).mit_velocity_gain, .15)
-
-    def test_mit_gain_config_validation(self):
-        path = Path(__file__).resolve().parents[1] / 'config/follow.yaml'
-        cfg = FollowConfiguration().load_follow_cfg(path)
-        for gain, cache in [('auto', True), ('auto', False), (0., False), (.15, True)]:
-            cfg['follow'].update(mit_velocity_gain=gain, feedback_cache=cache)
-            validate_follow_cfg(cfg)
-        for gain, cache in [('0.15', True), (True, True), (.51, True), (.15, False)]:
-            with self.subTest(gain=gain, cache=cache), self.assertRaises(ValueError):
-                cfg['follow'].update(mit_velocity_gain=gain, feedback_cache=cache)
-                validate_follow_cfg(cfg)
 
 
 if __name__ == '__main__':

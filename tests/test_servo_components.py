@@ -7,11 +7,27 @@ import numpy as np
 from robot_follow.configuration.follow import FollowConfiguration
 from robot_follow.control.components import ServoComponents
 from robot_follow.control.state import ServoState
+from robot_follow.control.timing import OpticalFlowSpeedLimit
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class ServoComponentsTests(unittest.TestCase):
+    def test_optical_flow_limit_uses_elapsed_frames_and_recovers_on_measurements(self):
+        limit = OpticalFlowSpeedLimit()
+        self.assertEqual(limit.update(True, 1.), 1.)
+        self.assertEqual(limit.update(False, 1.03), 1.)
+        self.assertEqual(limit.update(True, 1.06), 1.)
+        half = limit.update(True, 1.12)
+        self.assertAlmostEqual(half, .675)
+        self.assertEqual(limit.update(True, 1.12), half)
+        self.assertAlmostEqual(limit.update(True, 1.19), .35)
+        self.assertAlmostEqual(limit.update(False, 2.), .35)
+        self.assertAlmostEqual(limit.update(False, 2.03), .35 + .65 / 6)
+        for i in range(2, 8):
+            limit.update(False, 2. + i * .03)
+        self.assertEqual(limit.scale, 1.)
+
     def test_slow_palm_confirmation_uses_distinct_frames_and_has_a_deadline(self):
         state = ServoState()
         self.assertFalse(state.confirm_slow_palm(True, 1, 1., True))

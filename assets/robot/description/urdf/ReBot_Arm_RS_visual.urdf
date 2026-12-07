@@ -15,6 +15,9 @@
   <material name="rs_pla_black">
     <color rgba="0.090 0.106 0.102 1" />
   </material>
+  <material name="rs_soft_finger_black">
+    <color rgba="0.145 0.158 0.151 1" />
+  </material>
   <material name="rs_wordmark_black">
     <color rgba="0.010 0.012 0.011 1" />
   </material>
@@ -649,9 +652,18 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://rebotarm_bringup/description/meshes_rs/pla_left.STL" />
+          filename="package://rebotarm_bringup/description/meshes_rs/soft_gripper_left_mount.STL" />
       </geometry>
       <material name="rs_pla_black" />
+    </visual>
+    <!-- Registered upstream soft finger; see models/soft_gripper/source.json.
+         This is its undeformed shape, moving with the original jaw slider. -->
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://rebotarm_bringup/description/meshes_rs/soft_gripper_left_finger.STL" />
+      </geometry>
+      <material name="rs_soft_finger_black" />
     </visual>
     <visual>
       <origin
@@ -669,7 +681,17 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://rebotarm_bringup/description/meshes_rs/gripper_left.STL" />
+          filename="package://rebotarm_bringup/description/meshes_rs/cnc_left.STL" />
+      </geometry>
+    </collision>
+    <collision>
+      <geometry>
+        <mesh filename="package://rebotarm_bringup/description/meshes_rs/soft_gripper_left_mount.STL" />
+      </geometry>
+    </collision>
+    <collision>
+      <geometry>
+        <mesh filename="package://rebotarm_bringup/description/meshes_rs/soft_gripper_left_finger.STL" />
       </geometry>
     </collision>
   </link>
@@ -727,9 +749,16 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://rebotarm_bringup/description/meshes_rs/pla_right.STL" />
+          filename="package://rebotarm_bringup/description/meshes_rs/soft_gripper_right_mount.STL" />
       </geometry>
       <material name="rs_pla_black" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://rebotarm_bringup/description/meshes_rs/soft_gripper_right_finger.STL" />
+      </geometry>
+      <material name="rs_soft_finger_black" />
     </visual>
     <visual>
       <origin
@@ -747,7 +776,17 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://rebotarm_bringup/description/meshes_rs/gripper_right.STL" />
+          filename="package://rebotarm_bringup/description/meshes_rs/cnc_right.STL" />
+      </geometry>
+    </collision>
+    <collision>
+      <geometry>
+        <mesh filename="package://rebotarm_bringup/description/meshes_rs/soft_gripper_right_mount.STL" />
+      </geometry>
+    </collision>
+    <collision>
+      <geometry>
+        <mesh filename="package://rebotarm_bringup/description/meshes_rs/soft_gripper_right_finger.STL" />
       </geometry>
     </collision>
   </link>

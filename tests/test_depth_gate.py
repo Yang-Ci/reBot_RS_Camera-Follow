@@ -80,6 +80,31 @@ class DepthGateTests(unittest.TestCase):
         self.assertFalse(observation['z3d_frozen'])
         self.assertAlmostEqual(observation['z3d'], .45)
 
+    def test_supported_palm_motion_resumes_with_a_bounded_depth_step(self):
+        self.acquire()
+        observation = track()
+        for i, depth in enumerate((.53, .52, .525)):
+            self.gate.update(observation, depth, project, 1.06 + i*.025, palm_supported=True)
+            self.assertEqual(observation['z3d_frozen'], i < 2)
+        self.assertEqual(observation['depth_status'], '掌内多帧确认')
+        self.assertAlmostEqual(observation['z3d'], .45)
+
+    def test_jump_votes_require_recent_consistent_measured_palm_samples(self):
+        for middle, lost, bridged, supported, last_t in (
+                (.488, 0, False, True, 1.12), (.52, 1, False, True, 1.12),
+                (.52, 0, True, True, 1.12), (.52, 0, False, False, 1.12),
+                (.52, 0, False, True, 1.23), (.63, 0, False, True, 1.12)):
+            with self.subTest(middle=middle, lost=lost, bridged=bridged, supported=supported, t=last_t):
+                self.gate.reset_reference()
+                self.acquire()
+                self.gate.update(track(), .53, project, 1.055, palm_supported=True)
+                partial = track(lost)
+                partial['bridged'] = bridged
+                self.gate.update(partial, middle, project, 1.09, palm_supported=supported)
+                observation = track()
+                self.gate.update(observation, .53, project, last_t, palm_supported=True)
+                self.assertTrue(observation['z3d_frozen'])
+
     def test_reacquisition_requires_consecutive_measured_frames(self):
         observation = track()
         for i, value in enumerate((.4, .4, .4, .4, 0., .4, .4, .4, .4)):

@@ -2,6 +2,7 @@
 
 import argparse
 import math
+import os
 from pathlib import Path
 
 HOME_SPEED_LIMIT_DEG_S = math.degrees(0.5)  # DigitalTwin safe_home max_vel in rad/s
@@ -45,9 +46,10 @@ def parse_args(argv=None):
     p.add_argument("--grasp-cfg",
                    default=str(PROJECT_ROOT / "config" / "grasp.yaml"),
                    help="捏合→夹爪映射配置文件路径")
-    p.add_argument("--detector-backend", default="auto",
+    p.add_argument("--detector-backend", default=os.environ.get("REBOT_DETECTOR_BACKEND", "cpu"),
                    choices=["auto", "gpu", "cpu"],
-                   help="手掌检测推理后端：auto=优先GPU失败回退CPU（默认）")
+                   help="手掌检测推理后端：默认读取 REBOT_DETECTOR_BACKEND，未设置时用 cpu；gpu=强制GPU；"
+                        "auto=优先GPU，初始化失败时回退CPU")
     p.add_argument("--color-exposure", type=float, default=None, metavar="MS",
                    help="彩色手动曝光（毫秒）：不填=用 follow.yaml 的"
                         " color_exposure_ms（默认 0=自动）。快速挥手时"
@@ -71,4 +73,7 @@ def parse_args(argv=None):
                    help="由本机网页进程接收跟随启停信号，键盘快捷键由网页处理")
     p.add_argument("--web-auto-follow", action="store_true",
                    help="已停用：HOME 到位后需要主动启动跟随")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.detector_backend not in ("auto", "gpu", "cpu"):
+        p.error("REBOT_DETECTOR_BACKEND 必须为 cpu、gpu 或 auto")
+    return args

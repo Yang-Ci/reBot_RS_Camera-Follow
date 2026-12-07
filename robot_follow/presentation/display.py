@@ -2,8 +2,12 @@
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import time
+
 import cv2
 import numpy as np
+
+from robot_follow.presentation.stabilization import PreviewStabilizer
 
 
 @dataclass
@@ -31,7 +35,8 @@ class VisionDisplay:
     """Draw a snapshot; return a key for the runtime to interpret."""
     window_name = 'Palm Follow + Grasp'
 
-    def __init__(self, draw_palm: Callable, draw_landmarks: Callable):
+    def __init__(self, draw_palm: Callable, draw_landmarks: Callable, *, stabilize=False):
+        self.stabilizer = PreviewStabilizer() if stabilize else None
         self.draw_palm = draw_palm
         self.draw_landmarks = draw_landmarks
 
@@ -51,6 +56,9 @@ class VisionDisplay:
             cv2.line(display, p1, p2, (255, 0, 255), 3)
             cv2.circle(display, p1, 8, (255, 0, 255), cv2.FILLED)
             cv2.circle(display, p2, 8, (255, 0, 255), cv2.FILLED)
+        if self.stabilizer is not None:
+            self.stabilizer.update(frame.image, time.monotonic())
+            display = self.stabilizer.render(display)
         if frame.gripper_enabled:
             span = frame.gripper_open_deg - frame.gripper_closed_deg
             opening = (float(np.clip((frame.gripper_deg - frame.gripper_closed_deg) / span,

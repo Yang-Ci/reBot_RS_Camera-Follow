@@ -17,6 +17,7 @@ class DebugFrame:
     processing_ms: float
     hardware_time: bool
     dropped_frames: int
+    pinch_ratio: float | None = None
 
 
 def format_debug(frame: DebugFrame) -> str:
@@ -30,6 +31,8 @@ def format_debug(frame: DebugFrame) -> str:
     pinch = (f'pinch={frame.pinch_px:.0f}px→{frame.gripper_deg:.1f}°'
              if frame.pinch_px is not None else 'pinch=None')
     status: dict[str, Any] = frame.status
+    if frame.pinch_ratio is not None:
+        pinch += f' 掌长比={frame.pinch_ratio:.2f}'
     error = status.get('error', '')
     if frame.following and not status.get('ffm', True):
         error = f'{error}·静止' if error else '·静止'

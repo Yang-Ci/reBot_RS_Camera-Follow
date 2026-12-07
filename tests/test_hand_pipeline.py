@@ -1,10 +1,12 @@
 """Frame processing combines detector, bridge, tracker and depth gate."""
 import unittest
 from unittest import mock
+from types import SimpleNamespace
 
 import numpy as np
 
 from robot_follow.perception.depth import DepthGate
+from robot_follow.perception.depth_sampling import get_median_depth
 from robot_follow.perception.pipeline import HandPipeline
 
 
@@ -40,6 +42,57 @@ class HandPipelineTests(unittest.TestCase):
         self.assertIs(frame.landmarks, landmarks)
         self.assertFalse(frame.track['bridged'])
         self.assertAlmostEqual(frame.track['z3d'], .4)
+
+    def test_supported_depth_can_recover_beyond_single_pixel_range(self):
+        self.pipeline.sample_palm_interior = True
+        self.pipeline.median_depth = get_median_depth
+        self.pipeline.project = lambda u, v, z: (u*z/370., v*z/370., z)
+        landmarks = [SimpleNamespace(x=.5, y=.5) for _ in range(21)]
+        landmarks[0].y = 280/480
+        landmarks[5].x, landmarks[17].x = 300/640, 340/640
+        self.detector.detect.return_value = (320., 240., landmarks)
+        self.bridge.update.return_value = (320., 240., 'det')
+        depth = np.full((480, 640), 1200, np.uint16)
+        for i in range(8):
+            frame = self.pipeline.process(self.image, depth, .001, now=1+i*.03)
+        self.assertEqual(frame.track['z3d'], 0.)
+        depth[252:269, 301:340] = 740
+        for i in range(5):
+            frame = self.pipeline.process(self.image, depth, .001, now=2+i*.03)
+            self.assertAlmostEqual(frame.track['z3d'], 0. if i < 4 else .74, places=5)
+
+    def bottom_edge_palm(self):
+        self.pipeline.sample_palm_interior = True
+        self.pipeline.median_depth = get_median_depth
+        self.pipeline.project = lambda u, v, z: (u*z/370., v*z/370., z)
+        landmarks = [SimpleNamespace(x=.5, y=456/480) for _ in range(21)]
+        landmarks[0].y = 514/480
+        landmarks[5].x, landmarks[17].x = 294/640, 346/640
+        self.detector.detect.return_value = (320., 456., landmarks)
+        self.bridge.update.return_value = (320., 456., 'det')
+        return landmarks
+
+    def test_partial_palm_reacquires_at_70cm_when_original_midpoints_are_off_screen(self):
+        self.bottom_edge_palm()
+        depth = np.full((480, 640), 1250, dtype=np.uint16)
+        depth[464:477, 299:342] = 700
+        for i in range(5):
+            frame = self.pipeline.process(self.image, depth, .001, now=1+i*.025)
+            self.assertEqual(frame.track['depth_source'], 'palm_interior')
+            self.assertAlmostEqual(frame.track['z3d'], 0. if i<4 else .7, places=5)
+
+    def test_edge_windows_reject_conflicting_plausible_depths_or_a_single_patch(self):
+        landmarks = self.bottom_edge_palm()
+        depth = np.zeros((480, 640), dtype=np.uint16)
+        depth[466:471, 302:307] = 550
+        depth[466:471, 334:339] = 550
+        self.assertAlmostEqual(self.pipeline._interior_depth(depth, .001, landmarks, depth.shape), .55)
+        depth[466:471, 334:339] = 750
+        # The only two visible windows with returns disagree by 20 cm.
+        for present in (2, 1):
+            with self.subTest(windows=present):
+                self.assertEqual(self.pipeline._interior_depth(depth, .001, landmarks, depth.shape), 0.)
+            depth[466:471, 334:339] = 0
 
     def test_optical_flow_bridge_never_supplies_landmarks(self):
         self.detector.detect.return_value = (None, None, object())

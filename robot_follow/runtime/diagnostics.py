@@ -22,14 +22,21 @@ DIAG_FIELDS = [
     "q_act_1", "q_act_2", "q_act_3", "q_act_4", "q_act_5", "q_act_6",
     "q_fb_cmd_1", "q_fb_cmd_2", "q_fb_cmd_3", "q_fb_cmd_4", "q_fb_cmd_5",
     "q_fb_cmd_6", "hw_time_used", "error",
-    "obs_time", "obs_x", "obs_y", "obs_z", "fb_source", "mit_velocity_gain",
+    "obs_time", "obs_x", "obs_y", "obs_z", "palm_input_x", "palm_input_y", "palm_input_z", "fb_source",
     "gripper_cmd_deg", "gripper_closed_deg", "gripper_open_deg",
-    "obs_bridged", "obs_stale",
+    "obs_bridged", "obs_stale", "frame_id", "hand_mode", "hand_source", "depth_source", "depth_status", "motion_mode",
+    "palm_brake_scale", "optical_flow_speed_scale",
 ]
 
 
+HAND_FRAME_FIELDS = ("frame_id", "obs_time", "hand_mode", "hand_source", "u", "v",
+                     "depth_center_m", "depth_raw_m", "depth_source", "depth_status",
+                     "following", "motion_at_capture", "motion_detail")
+
+
 class DiagnosticRecorder:
-    def __init__(self, path, queue_size=8192):
+    def __init__(self, path, queue_size=8192, *, fields=DIAG_FIELDS):
+        self.fields = fields
         self.path = str(path)
         self.queue = queue.Queue(maxsize=max(128, int(queue_size)))
         self.dropped = 0
@@ -44,7 +51,7 @@ class DiagnosticRecorder:
         if self._thread is not None:
             return self
         self._file = open(self.path, "w", newline="", encoding="utf-8")
-        self._writer = csv.DictWriter(self._file, fieldnames=DIAG_FIELDS,
+        self._writer = csv.DictWriter(self._file, fieldnames=self.fields,
                                      extrasaction="ignore")
         self._writer.writeheader()
         self._file.flush()

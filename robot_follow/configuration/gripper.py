@@ -49,11 +49,19 @@ class GripperSettings:
     move_speed_threshold: float
     min_cutoff: float
     beta: float
+    palm_ratio_range: tuple[float, float] | None = None
 
     @classmethod
     def from_config(cls, config):
         pinch = config['pinch']
         gripper = config['gripper']
+        bounds = pinch.get('palm_ratio_range')
+        if bounds is not None:
+            if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+                raise ValueError('pinch.palm_ratio_range 需要闭合和张开两个比例')
+            bounds = tuple(map(float, bounds))
+            if not (0 <= bounds[0] < bounds[1] < math.inf):
+                raise ValueError('pinch.palm_ratio_range 需要有限且递增的非负比例')
         settings = cls(
             closed_px=float(pinch['closed_px']), open_px=float(pinch['open_px']),
             smoothing=float(pinch['smoothing']), deadband_deg=float(pinch['deadband_deg']),
@@ -62,7 +70,7 @@ class GripperSettings:
             hold_while_moving=bool(gripper.get('hold_while_moving', True)),
             move_speed_threshold=float(gripper.get('move_speed_threshold', .05)),
             min_cutoff=float(pinch.get('oe_min_cutoff', 1.2)),
-            beta=float(pinch.get('oe_beta', .05)))
+            beta=float(pinch.get('oe_beta', .05)), palm_ratio_range=bounds)
         numbers = (settings.closed_px, settings.open_px, settings.smoothing,
                    settings.deadband_deg, settings.closed_deg, settings.open_deg,
                    settings.move_speed_threshold, settings.min_cutoff, settings.beta)

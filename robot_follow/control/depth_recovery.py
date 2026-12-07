@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from robot_follow.perception.depth import PALM_SUPPORTED_MARGIN_M, REACQUISITION_FRAMES
+
 
 class DepthTargetRecovery:
     # Camera-space metres. Normal, depth-valid tracking bypasses this gate.
@@ -12,8 +14,11 @@ class DepthTargetRecovery:
     confirmation_frames = 3
     blend_seconds = .20
 
-    def __init__(self, neutral):
+    stable_radius_m = .02
+
+    def __init__(self, neutral, *, allow_new_position=False):
         self.neutral = neutral
+        self.allow_new_position = allow_new_position
         self.reset()
 
     def reset(self):
@@ -23,6 +28,7 @@ class DepthTargetRecovery:
         self.holding = False
         self.was_frozen = False
         self.candidate = None
+        self.candidate_relocated = False
         self.sequence = None
         self.count = 0
         self.release_time = None
@@ -49,27 +55,34 @@ class DepthTargetRecovery:
             # release the hold or contribute another vote.
             if waiting_for_frame and sequence == self.sequence:
                 return 0.0
-            # A tight cluster elsewhere can be another detection. Compare every
-            # recovery frame to the same pre-freeze target before counting it.
-            near_reference = valid and (self.reference is None or
-                                        np.linalg.norm(target - self.reference) <= self.jump_m)
+            if self.reference is None:
+                near_reference = valid and not self.allow_new_position
+            else:
+                near_reference = valid and np.linalg.norm(target - self.reference) <= self.jump_m
             # A centered palm at the requested distance can also re-arm tracking
             # without asking the arm to catch up across the workspace.
             centered = valid and np.linalg.norm(target - self.neutral) <= self.recenter_radius_m
-            if frozen or bridged or not (near_reference or centered):
+            relocated = not (near_reference or centered)
+            can_relocate = (self.allow_new_position and valid and np.isfinite(target).all() and
+                            0 < target[2] <= self.neutral[2] + PALM_SUPPORTED_MARGIN_M)
+            if frozen or bridged or not valid or (relocated and not can_relocate):
                 self.count = 0
                 self.candidate = None
                 self.sequence = sequence
             elif sequence != self.sequence:
                 self.sequence = sequence
-                if self.candidate is None or np.linalg.norm(target - self.candidate) > self.jump_m:
+                radius = self.stable_radius_m if relocated else self.jump_m
+                if (self.candidate is None or relocated != self.candidate_relocated
+                        or np.linalg.norm(target - self.candidate) > radius):
                     self.candidate = target.copy()
+                    self.candidate_relocated = relocated
                     self.count = 0
                 self.count += 1
-                if self.count >= self.confirmation_frames:
+                required = REACQUISITION_FRAMES if relocated else self.confirmation_frames
+                if self.count >= required:
                     self.holding = False
                     self.release_time = now
-                    if centered and not near_reference:
+                    if not near_reference:
                         self.anchor = self.neutral
             if self.holding:
                 return 0.0

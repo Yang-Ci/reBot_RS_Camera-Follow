@@ -15,6 +15,20 @@ from robot_follow.runtime.diagnostics import ActualFeedbackSampler
 
 
 class PacedFeedbackTests(unittest.TestCase):
+    def test_cached_sampler_preserves_hardware_age_without_requesting_joint_reads(self):
+        robot = mock.Mock()
+        robot.get_cached_feedback.return_value = (np.zeros(6), np.zeros(6), 10.)
+        sampler = ActualFeedbackSampler(robot, hz=100, cached=True)
+        with mock.patch('robot_follow.runtime.diagnostics.time.monotonic') as clock:
+            clock.return_value = 10.015
+            self.assertTrue(sampler.sample_once())
+            sample = sampler.snapshot()
+            self.assertEqual((sample['time'], sample['rate_hz'], sample['source']), (10., 100., 'cache'))
+            clock.return_value = 10.041
+            self.assertIsNone(sampler.snapshot())
+        robot.get_current_pos.assert_not_called()
+        robot.get_paced_feedback.assert_not_called()
+
     def test_slow_sweep_keeps_five_hz_and_ages_from_start(self):
         robot = types.SimpleNamespace(get_paced_feedback=lambda stop: (np.zeros(6), np.zeros(6)))
         sampler = ActualFeedbackSampler(robot, hz=20, paced=True)

@@ -69,13 +69,15 @@ class Gemini305Tests(unittest.TestCase):
             np.testing.assert_allclose([float(x) for x in first.get('xyz').split()],
                                        [float(x) for x in second.get('xyz').split()])
 
-    def test_gemini305_defaults_to_automatic_exposure_and_30_fps(self):
+    def test_gemini305_defaults_to_automatic_exposure_and_60_fps(self):
         args = SimpleNamespace(camera='gemini305', distance=None, gain=None, gain_x=None,
                                max_vel=None, fps=None, color_exposure=None)
         config = dict(distance=.35, gain=1.5, gain_x=1.5, max_vel=.1,
                       fps=60, color_exposure_ms=6.)
         options = resolve_motion_options(args, config)
-        self.assertEqual((options.camera_fps, options.color_exposure_ms), (30, 0.))
+        self.assertEqual((options.camera_fps, options.color_exposure_ms), (60, 0.))
+        args.fps = 30
+        self.assertEqual(resolve_motion_options(args, config).camera_fps, 30)
 
 if __name__ == '__main__':
     unittest.main()

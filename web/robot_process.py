@@ -225,6 +225,8 @@ class RobotProcess:
             raise ValueError('不支持的相机型号')
         if stationary_joint_hold is not None and type(stationary_joint_hold) is not bool:
             raise ValueError('静止关节保持选项无效')
+        if camera == 'gemini305' and fps is None:
+            fps = 60
         if fps is not None and (camera != 'gemini305' or type(fps) is not int or fps not in (30, 60)):
             raise ValueError('Gemini 305 帧率仅支持 30 或 60 FPS')
         if serial is not None or camera != 'gemini336':
@@ -320,7 +322,7 @@ class RobotProcess:
                 self._unlock_camera()
                 raise
             self.stopping = False
-            return {'ok': True, 'message': '正在移动到 HOME；到位后等待按 R 或张开手掌 3 秒'}
+            return {'ok': True, 'message': '正在移动到 HOME；到位后等待按 R 或张开手掌 2 秒'}
 
     def start_gravity(self):
         with self.lock:

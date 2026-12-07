@@ -77,12 +77,13 @@ def state_from_row(project, row, age):
         command_valid = row.get('q_cmd_valid')
         following = row.get('following') == '1'
         phase = row.get('phase', '')
+        hand = {k: row.get(k, '') for k in ('hand_mode', 'motion_mode', 'hand_source', 'depth_status', 'depth_source')}
         gripper = gripper_open_fraction(row)
         # Older logs did not include q_cmd_valid; active control was their only
         # command-validity indication. An explicit zero must never be overridden.
         usable_command = command_valid == '1' or (command_valid in (None, '') and following)
         if not actual and not usable_command:
-            return {'online': True, 'source': 'unavailable', 'joints': None, 'age_s': age, 'phase': phase,
+            return {**hand, 'online': True, 'source': 'unavailable', 'joints': None, 'age_s': age, 'phase': phase,
                     'gripper_open_fraction': gripper,
                     'servo_failed': row.get('servo_failed') == '1', 'gravity_state': row.get('gravity_state', ''), 'home_ready': row.get('home_ready') == '1', 'zero_recovery': row.get('zero_recovery') == '1',
                     'visible': row.get('visible') == '1', 'following': following,
@@ -113,7 +114,7 @@ def state_from_row(project, row, age):
                                               for q, c, p, offset in zip(joints, command, paired, offsets)]
             except (KeyError, TypeError, ValueError):
                 pass
-        return {'online': True, 'source': source, 'joints': joints, 'phase': phase,
+        return {**hand, 'online': True, 'source': source, 'joints': joints, 'phase': phase,
                 'gripper_open_fraction': gripper,
                 'servo_failed': row.get('servo_failed') == '1', 'gravity_state': row.get('gravity_state', ''), 'home_ready': row.get('home_ready') == '1', 'zero_recovery': row.get('zero_recovery') == '1',
                 'model_joints': model_joints, 'age_s': age,

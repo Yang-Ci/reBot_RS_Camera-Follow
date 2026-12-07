@@ -6,6 +6,60 @@ import math
 import numpy as np
 
 
+class OpticalFlowSpeedLimit:
+    """Scale translation using distinct camera frames during an optical-flow bridge."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.stamp = None
+        self.was_bridged = False
+        self.scale = 1.0
+
+    def update(self, bridged, stamp):
+        if self.stamp is not None and stamp <= self.stamp:
+            return self.scale
+        dt = 0.0 if self.stamp is None else stamp - self.stamp
+        if bridged:
+            if self.was_bridged:
+                self.scale = max(0.35, self.scale - 0.65 * dt / 0.12)
+        elif not self.was_bridged:
+            # Start the recovery clock at the first measured frame. A gap
+            # between observations is not evidence of sustained detection.
+            self.scale = min(1.0, self.scale + 0.65 * min(dt, 0.05) / 0.18)
+        self.was_bridged = bridged
+        self.stamp = stamp
+        return self.scale
+
+
+class PalmDecelerationBrake:
+    """Reduce translation as measured palm speed falls from a recent moving peak."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.stamp = None
+        self.peak_speed = 0.0
+        self.scale = 1.0
+
+    def update(self, speed, stamp, moving_threshold, max_gap):
+        if self.stamp is not None and stamp == self.stamp:
+            return self.scale
+        dt = 0.0 if self.stamp is None else stamp - self.stamp
+        if 0 < dt <= max_gap:
+            self.peak_speed = max(speed, self.peak_speed * math.exp(-dt / 0.40))
+        else:
+            self.peak_speed = speed
+        self.stamp = stamp
+        # Leave small variations and steady slow tracking alone. The existing
+        # stationary latch owns the final stop and release.
+        self.scale = (max(0.35, min(1.0, speed / (0.8 * self.peak_speed)))
+                      if self.peak_speed > moving_threshold else 1.0)
+        return self.scale
+
+
 def scaled_alpha(alpha, dt, nominal_dt=0.01):
     """把标称周期的 EMA 系数换算到实际 dt，避免周期抖动改变群延迟。"""
     alpha = float(np.clip(alpha, 1e-6, 1.0))

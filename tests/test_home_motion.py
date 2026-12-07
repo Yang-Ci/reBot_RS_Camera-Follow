@@ -56,6 +56,20 @@ class HomeMotionTests(unittest.TestCase):
         self.assertLessEqual(np.max(abs(speed)), 4.)
         np.testing.assert_allclose(samples[:, 6], 6.)
 
+    def test_home_waits_for_cached_actual_arrival_without_synchronous_reads(self):
+        with patch.dict(sys.modules, {'pinocchio': Mock()}):
+            module = importlib.import_module('rebot_adapter')
+        robot = object.__new__(module.RebotAdapter)
+        robot.io = SimpleNamespace(arm=self.arm, gripper_deg=0.)
+        robot.q_min, robot.q_max = np.full(6, -3.), np.full(6, 3.)
+        robot.get_current_pos = Mock(side_effect=AssertionError('unexpected synchronous read'))
+        goal = robot.get_command_pos()
+        read_actual = Mock(side_effect=[goal + .10, goal.copy()])
+        robot.move_to_joints(goal, synchronized_home=True, read_actual_joints=read_actual,
+                             raise_on_timeout=True)
+        self.assertEqual(read_actual.call_count, 2)
+        robot.get_current_pos.assert_not_called()
+
     def test_hold_replaces_home_trajectory_mid_move(self):
         self.arm.set_home_target([30.] * 6 + [0.])
         self.tick()
@@ -78,6 +92,42 @@ class HomeMotionTests(unittest.TestCase):
                                  cancel_requested=exiting)
         held = self.arm.get_command_angles()
         np.testing.assert_allclose(np.rad2deg(self.tick()[:, 0]), held, atol=1e-12)
+
+    def test_zero_return_uses_independent_arm_and_gripper_clocks_except_on_overheat(self):
+        start_deg = [-50.3, 29., 22., .9, -25.9, -1.1, 240.7]
+        for gripper, thermal in ((240.7, False), (5., False), (240.7, True)):
+            with self.subTest(gripper=gripper, thermal=thermal):
+                start_deg[-1] = gripper
+                start = np.deg2rad(start_deg)
+                self.arm.thermal_return_requested = thermal
+                self.arm.control_hz = 20.
+                self.arm.config = replace(self.arm.config, return_zero=replace(
+                    self.arm.config.return_zero, min_time_s=3., max_speed_deg_s=30.,
+                    thermal_max_speed_deg_s=30.))
+                clock = [0.]
+                packets = []
+                def advance(seconds):
+                    clock[0] += seconds
+                def send(positions, **kwargs):
+                    packets.append(np.array(positions))
+                with patch.object(self.module, 'time', SimpleNamespace(
+                        monotonic=lambda: clock[0], perf_counter=lambda: clock[0], sleep=advance)), \
+                        patch.object(self.arm, '_read_positions_rad', return_value=start), \
+                        patch.object(self.arm, '_read_temperatures_once', return_value=[25.] * 7), \
+                        patch.object(self.arm, '_send_mit_positions', side_effect=send):
+                    self.arm._safe_return_to_zero()
+                slope = 1.5 if thermal else 1.875
+                arm_time = max(3., slope * 50.3 / 30.)
+                grip_time = max(3., slope * gripper / 30.)
+                if thermal:
+                    arm_time = grip_time = max(arm_time, grip_time)
+                ticks = np.ceil(np.array([arm_time] * 6 + [grip_time]) * self.arm.control_hz)
+                u = np.minimum(np.arange(1, max(ticks) + 1)[:, None] / ticks, 1.)
+                progress = u**2 * (3 - 2*u) if thermal else u**3 * (10 - 15*u + 6*u**2)
+                np.testing.assert_allclose(packets[:-1], start * (1 - progress), atol=1e-12)
+                np.testing.assert_array_equal(packets[-1], np.zeros(7))
+                peak_speed = np.max(np.abs(np.diff(np.rad2deg([start, *packets]), axis=0))) * self.arm.control_hz
+                self.assertLessEqual(peak_speed, 30.)
 
     def test_follow_exit_keeps_preload_then_transfers_to_gravity(self):
         with patch.dict(sys.modules, {'pinocchio': Mock()}):
