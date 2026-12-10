@@ -64,6 +64,8 @@ class Gemini336Tests(unittest.TestCase):
         config_dir = str(ROOT / 'config')
         base = load_camera_follow_cfg('gemini2', None, config_dir)
         tuned = load_camera_follow_cfg('gemini305', None, config_dir)
+        self.assertEqual([tuned['follow'][k] for k in ('gain', 'gain_x', 'max_vel', 'hybrid_max_frames')],
+                         [2.3, 2.3, .40, 30])
         self.assertTrue(tuned['follow']['stationary_joint_hold'])
         self.assertFalse(base['follow']['stationary_joint_hold'])
         for key in ('kf_q', 'kf_r_xy', 'kf_r_z', 'kf_lead_ms', 'kf_lead_max_ms', 'vel_feedforward'):

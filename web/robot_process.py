@@ -30,11 +30,12 @@ def validate_motion_settings(settings):
     return result
 
 
-def speed_presets(project):
+def speed_presets(project, camera='gemini336'):
     """Read the same base and camera profiles used by the controller."""
     import yaml
     follow = {'gain': 2.5, 'gain_x': 1.8, 'max_vel': 0.30}
-    for name in ('follow.yaml', 'follow_gemini336.yaml'):
+    profile = 'follow_gemini305.yaml' if camera == 'gemini305' else 'follow_gemini336.yaml'
+    for name in ('follow.yaml', profile):
         path = Path(project) / 'config' / name
         if not path.exists() and name == 'follow.yaml':
             continue
@@ -45,7 +46,7 @@ def speed_presets(project):
         follow.update(data.get('follow', {}))
     configured = validate_motion_settings({key: follow[key] for key in ('gain', 'gain_x', 'max_vel')})
     return {'slow': {'gain': 1.5, 'gain_x': 1.5, 'max_vel': 0.10},
-            'medium': {'gain': 1.9, 'gain_x': 1.9, 'max_vel': 0.25},
+            'medium': configured if camera == 'gemini305' else {'gain': 1.9, 'gain_x': 1.9, 'max_vel': 0.25},
             'configured': configured}
 
 
@@ -236,6 +237,8 @@ class RobotProcess:
                 raise ValueError('所选设备与相机型号不一致或已离线，请刷新相机列表')
         if motion is not None:
             motion = validate_motion_settings(motion)
+        elif camera == 'gemini305':
+            motion = speed_presets(self.project, camera)[speed]
         with self.lock:
             if self.home_save and self.home_save['state'] == 'returning':
                 raise RuntimeError('HOME 保存和回零尚未完成')

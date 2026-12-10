@@ -59,12 +59,12 @@ class PalmIdentityTests(unittest.TestCase):
     def test_short_detector_gap_can_bridge_after_two_separated_hands(self):
         lock = self.acquired()
         self.assertEqual(lock.select([hand(0,.40), hand(1,.82)], 2, .10), 0)
-        for t in (.14, .19, .28):
+        for t in (.14, .19, .28, .45, .60):
             self.assertIsNone(lock.select([], 0, t))
             self.assertTrue(lock.allow_bridge)
-        self.assertIsNone(lock.select([], 0, .31))
+        self.assertIsNone(lock.select([], 0, .601))
         self.assertFalse(lock.allow_bridge)
-        self.assertEqual(lock.select([hand(0,.42)], 1, .33), 0)
+        self.assertEqual(lock.select([hand(0,.42)], 1, .62), 0)
 
     def test_a_gap_or_a_second_hand_interrupts_solo_confirmation(self):
         lock = self.acquired()

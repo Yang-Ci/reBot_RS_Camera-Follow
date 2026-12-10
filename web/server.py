@@ -181,7 +181,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(200, homes_response())
         if urlparse(self.path).path == '/api/robot/presets':
             try:
-                return self.send_json(200, {'presets': speed_presets(PROJECT)})
+                return self.send_json(200, {'presets': speed_presets(PROJECT),
+                                            'gemini305': speed_presets(PROJECT, 'gemini305')})
             except Exception as exc:
                 return self.send_json(503, {'error': f'无法读取速度配置: {exc}'})
         if urlparse(self.path).path == '/api/cameras':

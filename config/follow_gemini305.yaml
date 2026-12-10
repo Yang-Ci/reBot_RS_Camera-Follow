@@ -1,0 +1,8 @@
+follow:
+  gain: 2.3
+  gain_x: 2.3
+  max_vel: 0.40
+  hybrid_max_frames: 30  # 0.5 s at the maximum 60 FPS
+  position_deadband: 0.03
+  deadband_hysteresis: 1.6666666666666667
+  stationary_joint_hold: true

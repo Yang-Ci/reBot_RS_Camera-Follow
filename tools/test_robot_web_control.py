@@ -198,9 +198,14 @@ class RobotProcessTests(unittest.TestCase):
             self.assertIsNone(self.robot.process)
             with self.assertRaises(ValueError):
                 self.robot.start(serial='305', camera='gemini305', fps=90)
+            config = self.project / 'config'
+            config.mkdir(exist_ok=True)
+            (config / 'follow_gemini305.yaml').write_bytes((ROOT / 'config/follow_gemini305.yaml').read_bytes())
             self.robot.start(serial='305', camera='gemini305', fps=60)
         args = self.robot.process.args
         self.assertEqual(args[args.index('--fps') + 1], '60')
+        self.assertEqual([args[args.index(k)+1] for k in ('--gain', '--gain-x', '--max-vel')],
+                         ['2.3', '2.3', '0.4'])
         self.assertEqual(self.robot.status()['camera_fps'], 60)
         self.assertEqual(args[args.index('--camera') + 1], 'gemini305')
         self.assertEqual(self.robot.process.kwargs['env']['REBOT_CAMERA_SERIAL'], '305')

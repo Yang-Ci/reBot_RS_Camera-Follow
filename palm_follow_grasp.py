@@ -125,17 +125,12 @@ def load_follow_cfg(path):
 def load_camera_follow_cfg(camera, explicit_path, config_dir):
     """按相机叠加默认参数；显式配置始终优先。"""
     cfg = load_follow_cfg(explicit_path or os.path.join(config_dir, 'follow.yaml'))
-    if camera == 'gemini336' and explicit_path is None:
-        profile_path = os.path.join(config_dir, 'follow_gemini336.yaml')
+    if camera in ('gemini305', 'gemini336') and explicit_path is None:
+        profile_path = os.path.join(config_dir, f'follow_{camera}.yaml')
         with open(profile_path, encoding='utf-8') as f:
             profile = yaml.safe_load(f) or {}
         cfg['follow'].update(profile.get('follow', {}))
-        print(f'[配置] Gemini 336 静止稳定参数: {profile_path}', flush=True)
-    if camera == 'gemini305' and explicit_path is None:
-        cfg['follow'].update({'gain': 1.5, 'gain_x': 1.5, 'max_vel': 0.10,
-                              'position_deadband': 0.03, 'deadband_hysteresis': 5 / 3,
-                              'stationary_joint_hold': True})
-        print('[配置] Gemini 305 默认跟随参数（默认 60 FPS、自动曝光）', flush=True)
+        print(f'[配置] {camera} 默认跟随参数: {profile_path}', flush=True)
     return cfg
 
 

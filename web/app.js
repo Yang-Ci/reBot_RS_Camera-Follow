@@ -289,7 +289,11 @@
     for (const [key, id] of Object.entries(motionFields)) $(id).value = settings?.[key] ?? '';
   }
   function selectSpeedPreset() {
-    if (speedPresets) showMotion(speedPresets[$('robotSpeed').value]);
+    if (speedPresets) {
+      const model = $('robotCameraDevice').selectedOptions[0]?.dataset.model;
+      const presets = model === 'gemini305' ? speedPresets.gemini305 : speedPresets.presets;
+      showMotion(presets[$('robotSpeed').value]);
+    }
     $('robotSafetyConfirm').checked = false;
     $('robotParameterHint').textContent = '切换档位加载预设；修改在下次初始化时生效。普通 HOME 速度上限约 28.65°/s，近限位恢复为 4°/s。';
     updateRobotButtons();
@@ -308,7 +312,7 @@
     try {
       const response = await fetch('/api/robot/presets', {cache:'no-store'}), data = await response.json();
       if (!response.ok) throw Error(data.error || '读取速度配置失败');
-      speedPresets = data.presets;
+      speedPresets = data;
       if (!controllerState.running) selectSpeedPreset();
       updateRobotButtons();
     } catch (error) { speedPresets = null; robotMessage(error.message, true); updateRobotButtons(); }
@@ -432,6 +436,7 @@
     if (!name) return;
     if (model !== holdDefaultModel) {
       holdDefaultModel = model;
+      if (!controllerState.running && speedPresets) selectSpeedPreset();
       $('robotStationaryHold').checked = controllerState.running && typeof controllerState.stationary_joint_hold === 'boolean'
         ? controllerState.stationary_joint_hold : (model === 'gemini305' || model === 'gemini336');
     }

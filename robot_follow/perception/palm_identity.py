@@ -97,7 +97,7 @@ class PalmIdentity:
             separated = (self.target is not None and self.other is not None
                          and np.linalg.norm(self.target.xy - self.other.xy)
                          > max(.18, self.target.span + self.other.span))
-            self.allow_bridge = (self.target is not None and 0 <= now - self.seen <= .20
+            self.allow_bridge = (self.target is not None and 0 <= now - self.seen <= .50
                                  and (now - self.crowded_at > .30 or separated)
                                  and self.state in ('locked', 'gap'))
             self.state = 'gap' if self.allow_bridge else 'missing'
