@@ -111,6 +111,17 @@ class PalmIdentityTests(unittest.TestCase):
         self.assertIsNone(lock.select(frame, 2, .70))
         self.assertEqual(lock.select(frame, 2, .74), 1)
 
+    def test_flow_confirmation_requires_space_depth_and_fresh_identity(self):
+        lock = self.acquired()
+        def agrees(palms, time, xy=(.4,.4)):
+            lock.select(palms, len(palms), time)
+            return lock.supports_flow(np.asarray(xy)*640., 640, time)
+        self.assertTrue(agrees([hand(0,.39), hand(1,.41)], .08))
+        self.assertFalse(agrees([hand(0,.39), hand(1,.41)], .09, (.56,.4)))
+        self.assertFalse(agrees([hand(0,.37), hand(1,.43)], .10))
+        self.assertFalse(agrees([hand(0,.39,z=.37), hand(1,.41,z=.43)], .11))
+        self.assertFalse(agrees([hand(0,.39), hand(1,.41)], .20))
+
     def test_ambiguity_suppresses_bridge_and_pinch(self):
         detector = SimpleNamespace(identity=self.acquired(), detected_count=2, world_landmarks='old')
         def detect(image, *, depth, scale, now):

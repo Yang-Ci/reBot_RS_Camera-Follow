@@ -113,6 +113,7 @@ class HandPipeline:
                 self.gripper_mask = GripperMask(w, h)
             detection_image = self.gripper_mask.apply_rgb(detection_image)
         identity = getattr(self.detector, 'identity', None)
+        verify_flow = False
         if isinstance(identity, PalmIdentity):
             previous = identity.target
             u, v, landmarks = self.detector.detect(detection_image, depth=depth_raw, scale=depth_scale, now=now)
@@ -126,7 +127,13 @@ class HandPipeline:
                               and abs(identity.target.depth - gate.reference) <= gate.max_jump)
                 if not keep_depth:
                     gate.reset_reference()
-            if identity.reacquired or (u is None and not identity.allow_bridge):
+            decision_time = time.monotonic() if now is None else now
+            verify_flow = (u is None and decision_time - identity.seen <= .12
+                           and self.detector.detected_count == len(identity.frame_candidates)
+                           and ((identity.state == 'ambiguous' and len(identity.frame_candidates) == 2)
+                                or (identity.state == 'waiting_target' and identity.reason in
+                                    ('confirm_next_frame', 'owner_mismatch'))))
+            if identity.reacquired or (u is None and not identity.allow_bridge and not verify_flow):
                 self.bridge.reset()
         else:
             identity = None
@@ -141,6 +148,10 @@ class HandPipeline:
         detection_finished = time.perf_counter()
         bridge_image = detection_image if self.mask_rgb_gripper else color_image
         bu, bv, source = self.bridge.update(bridge_image, (u, v) if u is not None else None)
+        if verify_flow and (source != 'lk' or not identity.supports_flow(
+                (bu, bv), color_image.shape[1], time.monotonic() if now is None else now)):
+            self.bridge.reset()
+            source = None
         if source == 'lk':
             u, v = bu, bv
             landmarks = None
@@ -183,6 +194,12 @@ class HandPipeline:
             if held_depth and track.get('z3d_frozen'):
                 track['depth_source'] = 'held'
         world = getattr(self.detector, 'world_landmarks', None) if landmarks is not None else None
+        flow_confirmed = (verify_flow and source == 'lk' and u is not None and track is not None
+                          and track['lost'] == 0 and track['z3d'] > 0)
+        identity_state = identity.state if identity else ''
+        if flow_confirmed:
+            identity_state = 'verified_flow'
+            track['depth_status'] = '光流与掌心位置吻合，仅平面跟随'
         return HandFrame(track, landmarks, detection_finished, (u, v) if u is not None else None, world,
-                         self.detector.detected_count if identity else None, identity.state if identity else '',
+                         self.detector.detected_count if identity else None, identity_state,
                          identity.reason if identity else '', identity.frame_candidates if identity else ())

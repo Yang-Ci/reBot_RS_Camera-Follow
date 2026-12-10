@@ -136,6 +136,38 @@ class HandPipelineTests(unittest.TestCase):
         self.assertEqual(frame.track['z3d'], 0.)
         self.pipeline.median_depth.assert_not_called()
 
+    def test_overlap_flow_publishes_only_planar_observation(self):
+        from robot_follow.perception.palm_identity import PalmIdentity, Palm
+        from robot_follow.runtime.observation import TargetObservation
+        identity = self.detector.identity = PalmIdentity()
+        def palm(i, x): return Palm(i, np.array([x,.4]), .12, 'Right', .4)
+        for i in range(3):
+            identity.select([palm(0,.4)], 1, 1.+i*.025)
+        self.detector.detected_count = 2
+        def detect(image, *, depth, scale, now):
+            self.assertIsNone(identity.select([palm(0,.394), palm(1,.406)], 2, now))
+            return None, None, None
+        self.detector.detect.side_effect = detect
+        self.gate.reference, self.gate.reference_time = .4, 1.05
+        self.bridge.update.return_value = (256., 256., 'lk')
+        obs = TargetObservation()
+        for t, accepted in ((1.09,True), (1.13,True), (1.18,False)):
+            if not accepted:
+                self.bridge.update.return_value = (None,None,None)
+            f = self.pipeline.process(self.image, None, .001, now=t)
+            obs.publish(f.track, observed_at=t, published_at=t, arrived_at=t, hardware_time=False,
+                        identity_state=f.identity_state)
+            self.assertEqual(obs.visible, accepted)
+            self.assertIsNone(f.landmarks)
+            self.assertIsNone(f.world_landmarks)
+            if accepted:
+                self.assertTrue(obs.bridged and obs.frozen)
+                self.assertEqual(f.identity_state, 'verified_flow')
+            else:
+                self.assertIsNone(obs.position_cam)
+            self.assertEqual(identity.seen, 1.05)
+            self.assertEqual(self.gate.reference_time, 1.05 if accepted else 0.)
+
     def test_depth_comes_from_this_frames_hand_even_if_filtered_pixel_lags(self):
         from robot_follow.perception.depth_sampling import get_median_depth
         self.pipeline.median_depth = get_median_depth

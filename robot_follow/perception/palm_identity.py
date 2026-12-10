@@ -74,6 +74,33 @@ class PalmIdentity:
             return np.inf
         return distance / radius + .4 * abs(np.log(ratio)) + 2. * dz
 
+    def supports_flow(self, uv, width, now):
+        """Validate a short optical-flow step without changing the locked identity."""
+        owner = self.target
+        age = now - self.seen
+        palms = self.frame_candidates
+        if owner is None or not 0 <= age <= .12 or not owner.depth or not palms:
+            return False
+        if len(palms) == 1 and now - self.crowded_at <= .30:
+            if self.reason != 'confirm_next_frame' or not owner.side or palms[0].side != owner.side:
+                return False
+        predicted = owner.xy + self.velocity * min(age, .08)
+        xy = np.asarray(uv, dtype=float) / width
+        if np.linalg.norm(xy - predicted) > min(.14, max(.05, owner.span)):
+            return False
+        # All current detections must support the same local image motion.
+        # This does not assign landmarks, a new identity, or an axial target.
+        if len(palms) == 2:
+            a, b = palms
+            if (np.linalg.norm(a.xy - b.xy) > .04 or abs(a.depth - b.depth) > .025
+                    or (a.side and b.side and a.side != b.side)
+                    or (owner.side and any(p.side and p.side != owner.side for p in palms))):
+                return False
+        return all(p.depth > 0 and abs(p.depth - owner.depth) <= .06
+                   and .65 <= p.span / owner.span <= 1.55
+                   and np.linalg.norm(p.xy - xy) <= min(.04, .35 * owner.span)
+                   for p in palms)
+
     def _solo_conflict(self, palm, now, owner_score):
         other, owner = self.other, self.target
         age = now - self.other_seen
