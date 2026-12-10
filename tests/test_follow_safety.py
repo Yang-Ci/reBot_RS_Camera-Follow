@@ -95,6 +95,24 @@ class TableGuardTests(unittest.TestCase):
 
 
 class DepthRecoveryTests(unittest.TestCase):
+    def test_305_compares_frozen_palm_with_measurement_and_blends_from_command(self):
+        gate = DepthTargetRecovery(np.array([0., 0., .35]), allow_new_position=True)
+        measurement = np.array([.023661, .132903, .311220])
+        command = np.array([.060324, .195129, .325140])
+        weak = np.array([.023470, .142571, .35])
+        gate.apply(command, 1., True, measurement=measurement)
+        self.assertEqual(gate.update(weak, True, True, 283, 1., bridged=True), 1.)
+        self.assertFalse(gate.holding)
+        # A real lateral jump still holds at the last command, not the raw palm.
+        gate.update(weak + [.10, 0., 0.], True, True, 284, 1.03)
+        self.assertTrue(gate.holding)
+        np.testing.assert_array_equal(gate.anchor, command)
+        for i in range(3):
+            w = gate.update(measurement, True, False, 285+i, 1.06+i*.03)
+        self.assertFalse(gate.holding)
+        np.testing.assert_array_equal(gate.apply(measurement, w, True, measurement=measurement), command)
+        np.testing.assert_array_equal(gate.reference, measurement)
+
     def test_new_position_requires_stable_measured_frames_and_blends_from_neutral(self):
         neutral = np.array([0., 0., .35])
         gate = DepthTargetRecovery(neutral, allow_new_position=True)

@@ -673,7 +673,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 target_cam = depth_recovery.apply(
                     target_cam, recovery_weight,
                     trusted=visible and not bridged and not frozen_meas and not depth_recovery.holding
-                    and not context.servo_state.kf_rejected_now)
+                    and not context.servo_state.kf_rejected_now,
+                    measurement=observed_target if context.stabilize_palm else None)
                 pos_err_cam = target_cam - target_desired
                 if lateral_only:
                     pos_err_cam[2] = 0.
@@ -873,8 +874,14 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.control_status["joint_speed"] = float(np.linalg.norm(joint_vel))
                     _status = "贴墙滑动中" if wall_touch else ""
                     if depth_recovery.holding:
-                        if context.allow_new_palm_position:
-                            _status = "深度跳变，保持中，请将手掌在目标位置停稳"
+                        if context.allow_new_palm_position and not visible:
+                            reason = frame_fields.get('depth_status', '')
+                            if not reason or stale_observation or reason == '有效':
+                                reason = '等待新的掌心观测'
+                            _status = f'{reason}，保持位置'
+                        elif context.allow_new_palm_position:
+                            _status = ('等待掌心实测深度，保持位置' if frozen_meas or bridged
+                                       else '掌心位置变化较大，正在确认连续有效帧')
                         else:
                             _status = (f"深度跳变，保持中，请将手移回原处或在画面中央约{context.desired_depth * 100:g}厘米处停稳"
                                        if depth_recovery.reference is not None else "等待连续有效深度帧")

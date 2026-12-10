@@ -94,11 +94,13 @@ class DepthTargetRecovery:
             self.release_time = None
         return fraction * fraction * (3.0 - 2.0 * fraction)
 
-    def apply(self, target, weight, trusted):
+    def apply(self, target, weight, trusted, *, measurement=None):
         if weight < 1.0:
             start = self.neutral if self.anchor is None else self.anchor
             target = start + weight * (target - start)
         self.last_target = target.copy()
         if trusted:
-            self.reference = self.last_target
+            # Compare camera observations in the same space and time domain.
+            # The control target can include lead, a hold anchor or a recovery blend.
+            self.reference = self.last_target if measurement is None else measurement.copy()
         return target
