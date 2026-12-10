@@ -70,8 +70,10 @@ class Gemini336Tests(unittest.TestCase):
         self.assertFalse(base['follow']['stationary_joint_hold'])
         for key in ('kf_q', 'kf_r_xy', 'kf_r_z', 'kf_lead_ms', 'kf_lead_max_ms', 'vel_feedforward'):
             self.assertEqual(tuned['follow'][key], base['follow'][key])
+        self.assertEqual(tuned['workspace'], {**base['workspace'], 'min': [-.40, -.12, .03]})
         explicit = load_camera_follow_cfg('gemini305', str(ROOT / 'config/follow.yaml'), config_dir)
         self.assertFalse(explicit['follow']['stationary_joint_hold'])
+        self.assertEqual(explicit['workspace'], base['workspace'])
 
     def test_stationary_lock_holds_once_and_releases_on_motion(self):
         robot = mock.Mock()

@@ -604,6 +604,10 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
                         return_value=np.array([0., 0., -.04, 0., 0., 0.])):
             self.refresh()
             self.commands.put(True)
+            self.wait_for(lambda: self.status['active'])
+            self.robot.move_to_joints.assert_not_called()
+            self.height = .234
+            self.refresh()
             self.wait_for(lambda: '已返回 HOME' in self.status['error'])
         self.robot.move_to_joints.assert_called_once()
         self.assertFalse(self.control.following)

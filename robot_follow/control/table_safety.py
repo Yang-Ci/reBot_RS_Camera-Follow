@@ -11,6 +11,7 @@ import numpy as np
 # Furthest gripper vertex from joint6 across both modeled finger extremes is
 # approximately 0.174 m. The remaining margin is provisional; verify in situ.
 MIN_JOINT6_HEIGHT_M = 0.23
+TABLE_HOME_HEIGHT_M = MIN_JOINT6_HEIGHT_M + .005
 SLOWDOWN_HEIGHT_M = 0.30
 MAX_FEEDBACK_AGE_S = 0.30
 MAX_TRACKING_ERROR_RAD = math.radians(40.0)

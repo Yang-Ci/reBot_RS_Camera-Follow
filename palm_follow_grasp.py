@@ -130,6 +130,7 @@ def load_camera_follow_cfg(camera, explicit_path, config_dir):
         with open(profile_path, encoding='utf-8') as f:
             profile = yaml.safe_load(f) or {}
         cfg['follow'].update(profile.get('follow', {}))
+        cfg['workspace'].update(profile.get('workspace', {}))
         print(f'[配置] {camera} 默认跟随参数: {profile_path}', flush=True)
     return cfg
 

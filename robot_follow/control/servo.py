@@ -14,7 +14,7 @@ from robot_follow.control.boundary_home import return_at_boundary, workspace_bra
 from robot_follow.control.feedback import near_limit_feedback_error, feedback_corrected_joints
 from robot_follow.control.depth_recovery import DepthTargetRecovery
 from robot_follow.perception.palm_stabilizer import PalmStabilizer
-from robot_follow.control.table_safety import MIN_JOINT6_HEIGHT_M, feedback_error, limit_downward_velocity
+from robot_follow.control.table_safety import TABLE_HOME_HEIGHT_M, feedback_error, limit_downward_velocity
 from robot_follow.control.state import ServoState
 from robot_follow.runtime.observation import TargetObservation
 from robot_follow.runtime.control import RunControl
@@ -779,7 +779,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
 
                 approaching_table = False
                 if context.table_safety_enabled:
-                    approaching_table = v_world[2] < 0 and min(tcp_pos[2], actual_tcp[2]) <= MIN_JOINT6_HEIGHT_M + .01
+                    approaching_table = v_world[2] < 0 and min(tcp_pos[2], actual_tcp[2]) <= TABLE_HOME_HEIGHT_M
                     v_world[2], _ = limit_downward_velocity(v_world[2], tcp_pos[2], actual_tcp[2])
 
                 early_wall = ''

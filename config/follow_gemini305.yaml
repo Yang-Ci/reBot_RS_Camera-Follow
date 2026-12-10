@@ -6,3 +6,5 @@ follow:
   position_deadband: 0.03
   deadband_hysteresis: 1.6666666666666667
   stationary_joint_hold: true
+workspace:
+  min: [-0.40, -0.12, 0.03]  # 基座系 X/Y/Z 下限（米）
