@@ -64,23 +64,6 @@ class RuntimeBoundaryTests(unittest.TestCase):
                             published_at=3., hardware_time=False)
         self.assertIsNone(observation.position_cam)
 
-    def test_identity_conflict_drops_the_coasting_position(self):
-        track = dict(lost=0, x3d=.01, y3d=.02, z3d=.35)
-        times = dict(observed_at=1., arrived_at=1., published_at=1., hardware_time=False)
-        for state in ('ambiguous', 'waiting_single', 'waiting_target', 'acquiring'):
-            obs = TargetObservation()
-            obs.publish(track, **times, identity_state='locked')
-            obs.publish(track, **times, identity_state=state)
-            obs.record_frame(None, 'none', state)
-            self.assertNotEqual(obs.frame_fields['depth_status'], '未检测到手')
-            self.assertEqual(obs.sequence, 1)
-            self.assertIsNone(obs.position_cam)
-            self.assertFalse(obs.visible)
-            obs.publish(dict(lost=1), **times, identity_state='missing')
-            self.assertIsNone(obs.position_cam)
-            obs.publish(track, **times, identity_state='locked')
-            self.assertTrue(obs.visible)
-
     def test_servo_vector_state_is_independent_between_runs(self):
         first, second = ServoState(), ServoState()
         first.actual_velocity[0] = 1.0

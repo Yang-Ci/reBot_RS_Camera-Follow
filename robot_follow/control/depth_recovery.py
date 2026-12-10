@@ -1,7 +1,5 @@
 """Continuity of camera targets across unreliable depth observations."""
 
-from collections import deque
-
 import numpy as np
 
 from robot_follow.perception.depth import PALM_SUPPORTED_MARGIN_M, REACQUISITION_FRAMES
@@ -21,11 +19,9 @@ class DepthTargetRecovery:
     def __init__(self, neutral, *, allow_new_position=False):
         self.neutral = neutral
         self.allow_new_position = allow_new_position
-        self.motion_samples = deque(maxlen=REACQUISITION_FRAMES)
         self.reset()
 
     def reset(self):
-        self.motion_samples.clear()
         self.reference = None
         self.last_target = None
         self.anchor = None
@@ -37,36 +33,14 @@ class DepthTargetRecovery:
         self.count = 0
         self.release_time = None
 
-    def _continuous_motion(self, target, stamp, sequence):
-        samples = self.motion_samples
-        if samples:
-            prev_stamp, prev_sequence, prev = samples[-1]
-            dt = stamp - prev_stamp
-            # Count consecutive camera measurements; one teleport or gap starts over.
-            if (sequence != prev_sequence + 1 or not 0 < dt <= .10
-                    or np.linalg.norm(target - prev) > min(.06, .006 + 1.2 * dt)
-                    or abs(target[2] - prev[2]) > .025):
-                samples.clear()
-        samples.append((stamp, sequence, target.copy()))
-        if len(samples) < samples.maxlen:
-            return False
-        start, _, origin = samples[0]
-        displacement = target - origin
-        if np.linalg.norm(displacement) < .035:
-            return False
-        # Compare intermediate measurements with a constant-velocity segment.
-        return all(np.linalg.norm(point - origin - displacement * ((t-start)/(stamp-start))) <= .015
-                   for t, _, point in list(samples)[1:-1])
-
     def update(self, target, visible, frozen, sequence, now, *, bridged=False,
-               waiting_for_frame=False, measured_at=None):
+               waiting_for_frame=False):
         """Return the recovery weight. Count only distinct valid camera frames."""
         valid = visible and target is not None
         if valid and (frozen or self.was_frozen) and not self.holding:
             if (self.reference is None or
                     np.linalg.norm(target[:2] - self.reference[:2]) > self.jump_m):
                 self.holding = True
-                self.motion_samples.clear()
                 self.anchor = self.last_target
                 self.release_time = None
                 self.candidate = None
@@ -94,7 +68,6 @@ class DepthTargetRecovery:
             if frozen or bridged or not valid or (relocated and not can_relocate):
                 self.count = 0
                 self.candidate = None
-                self.motion_samples.clear()
                 self.sequence = sequence
             elif sequence != self.sequence:
                 self.sequence = sequence
@@ -106,12 +79,7 @@ class DepthTargetRecovery:
                     self.count = 0
                 self.count += 1
                 required = REACQUISITION_FRAMES if relocated else self.confirmation_frames
-                moving = False
-                if relocated and can_relocate:
-                    moving = self._continuous_motion(target, now if measured_at is None else measured_at, sequence)
-                else:
-                    self.motion_samples.clear()
-                if self.count >= required or moving:
+                if self.count >= required:
                     self.holding = False
                     self.release_time = now
                     if not near_reference:
@@ -126,13 +94,11 @@ class DepthTargetRecovery:
             self.release_time = None
         return fraction * fraction * (3.0 - 2.0 * fraction)
 
-    def apply(self, target, weight, trusted, *, measurement=None):
+    def apply(self, target, weight, trusted):
         if weight < 1.0:
             start = self.neutral if self.anchor is None else self.anchor
             target = start + weight * (target - start)
         self.last_target = target.copy()
         if trusted:
-            # Compare camera observations in the same space and time domain.
-            # The control target can include lead, a hold anchor or a recovery blend.
-            self.reference = self.last_target if measurement is None else measurement.copy()
+            self.reference = self.last_target
         return target

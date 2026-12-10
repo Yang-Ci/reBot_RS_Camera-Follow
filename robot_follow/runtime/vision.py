@@ -1,6 +1,5 @@
 """Run the camera, hand tracking, gripper and optional local display."""
 
-import json
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -154,21 +153,15 @@ def run_vision(context: VisionContext):
             ms_grab = 0.9 * ms_grab + 0.1 * (_t1 - _t0) * 1000
             ms_det = 0.9 * ms_det + 0.1 * (hand_frame.detection_finished - _t1) * 1000
 
-            candidate_details = ''
-            if record_status and context.resources.frame_recorder is not None:
-                candidate_details = json.dumps([
-                    dict(index=p.index, x=round(float(p.xy[0]), 5), y=round(float(p.xy[1]), 5),
-                         span=round(float(p.span), 5), side=p.side, depth_m=round(p.depth, 4))
-                    for p in hand_frame.candidates], separators=(',', ':'))
             target_publish_time = time.monotonic()
             with context.lock:
                 context.observation.publish(track, observed_at=frame_obs_time,
                                     arrived_at=frame_arrival_time,
                                     published_at=target_publish_time,
-                                    hardware_time=frame_hw_time, identity_state=hand_frame.identity_state)
+                                    hardware_time=frame_hw_time)
                 if record_status:
                     source = 'lk' if context.observation.bridged else 'rgb' if hand_frame.pixel is not None else 'none'
-                    context.observation.record_frame(track, source, hand_frame.identity_state)
+                    context.observation.record_frame(track, source)
                     if context.resources.frame_recorder is not None:
                         u, v = hand_frame.pixel or ('', '')
                         status = context.control_status
@@ -178,8 +171,6 @@ def run_vision(context: VisionContext):
                         context.resources.frame_recorder.log({
                             **context.observation.frame_fields, 'obs_time': frame_obs_time, 'u': u, 'v': v,
                             'detected_hands': hand_frame.detected_hands, 'identity_state': hand_frame.identity_state,
-                            'identity_reason': hand_frame.identity_reason,
-                            'candidate_palms': candidate_details,
                             'depth_center_m': track.get('depth_center_m', '') if track else '',
                             'depth_raw_m': track.get('depth_raw_m', '') if track else '',
                             'following': int(following), 'motion_at_capture': 'no_arm' if context.robot is None else mode,

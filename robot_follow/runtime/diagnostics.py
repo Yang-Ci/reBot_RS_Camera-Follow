@@ -25,14 +25,13 @@ DIAG_FIELDS = [
     "obs_time", "obs_x", "obs_y", "obs_z", "palm_input_x", "palm_input_y", "palm_input_z", "fb_source",
     "gripper_cmd_deg", "gripper_closed_deg", "gripper_open_deg",
     "obs_bridged", "obs_stale", "frame_id", "hand_mode", "hand_source", "depth_source", "depth_status", "motion_mode",
-    *(f"{name}_{i}" for name in ("qd_cmd_rad_s", "qd_motor_rad_s") for i in range(1, 7)),
-    "lateral_only", "palm_brake_scale", "optical_flow_speed_scale",
+    "palm_brake_scale", "optical_flow_speed_scale",
 ]
 
 
 HAND_FRAME_FIELDS = ("detected_hands", "identity_state", "frame_id", "obs_time", "hand_mode", "hand_source", "u", "v",
                      "depth_center_m", "depth_raw_m", "depth_source", "depth_status",
-                     "following", "motion_at_capture", "motion_detail", "identity_reason", "candidate_palms")
+                     "following", "motion_at_capture", "motion_detail")
 
 
 class DiagnosticRecorder:
@@ -125,8 +124,7 @@ def feedback_age_ms(snapshot, now, hz):
 class ActualFeedbackSampler:
     """Sample joint feedback on a worker, either from SDK caches or direct reads."""
 
-    def __init__(self, robot, hz=1.0, max_failures=3, paced=False, cached=False, log_velocity=False):
-        self.log_velocity = cached and log_velocity
+    def __init__(self, robot, hz=1.0, max_failures=3, paced=False, cached=False):
         self.cached = cached
         self.robot = robot
         self.paced = bool(paced and callable(getattr(robot, 'get_paced_feedback', None)))
@@ -156,10 +154,7 @@ class ActualFeedbackSampler:
         """读取实际角后立即记录内存指令角，供同点跟踪误差分析。"""
         started = time.monotonic()
         try:
-            velocity = None
-            if self.log_velocity:
-                actual, command, stamp, velocity = self.robot.get_cached_feedback(include_velocity=True)
-            elif self.cached:
+            if self.cached:
                 actual, command, stamp = self.robot.get_cached_feedback()
             elif self.paced:
                 actual, command = self.robot.get_paced_feedback(self._stop)
@@ -181,8 +176,6 @@ class ActualFeedbackSampler:
                 "actual": actual, "command": command,
                 "source": "cache" if self.cached else "direct",
             }
-            if velocity is not None:
-                snapshot["motor_velocity"] = velocity
             with self._lock:
                 self._snapshot = snapshot
                 self.failures = 0

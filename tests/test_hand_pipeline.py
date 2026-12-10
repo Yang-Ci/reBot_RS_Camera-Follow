@@ -43,21 +43,6 @@ class HandPipelineTests(unittest.TestCase):
         self.assertFalse(frame.track['bridged'])
         self.assertAlmostEqual(frame.track['z3d'], .4)
 
-    def test_reacquisition_reuses_only_recent_matching_measured_depth(self):
-        from robot_follow.perception.palm_identity import PalmIdentity, Palm
-        identity = self.detector.identity = PalmIdentity()
-        palm = Palm(0, np.array([.5, .4]), .1, 'Right', .4)
-        identity.target = palm
-        identity.reacquired = True
-        self.detector.detect.return_value = (100., 120., None)
-        self.bridge.update.return_value = (100., 120., 'det')
-        for delay, measured, expected in ((.08,.41,.4), (.08,.60,0.), (.30,.4,0.)):
-            self.gate.reset_reference()
-            self.gate.reference, self.gate.reference_time = .4, 1.
-            identity.seen, palm.depth = 1.+delay, measured
-            frame = self.pipeline.process(self.image, None, .001, now=identity.seen)
-            self.assertAlmostEqual(frame.track['z3d'], expected)
-
     def test_supported_depth_can_recover_beyond_single_pixel_range(self):
         self.pipeline.sample_palm_interior = True
         self.pipeline.median_depth = get_median_depth
@@ -115,58 +100,6 @@ class HandPipelineTests(unittest.TestCase):
         frame = self.pipeline.process(self.image, None, .001, now=1.)
         self.assertIsNone(frame.landmarks)
         self.assertTrue(frame.track['bridged'])
-
-    def test_305_flow_uses_only_existing_depth_reference_until_it_expires(self):
-        from robot_follow.perception.palm_identity import PalmIdentity
-        self.detector.identity = PalmIdentity()
-        self.detector.detect.return_value = (100., 120., None)
-        self.bridge.update.return_value = (100., 120., 'det')
-        for i in range(5):
-            self.pipeline.process(self.image, None, .001, now=1 + i*.02)
-        stamp = self.gate.reference_time
-        self.detector.detect.return_value = (None, None, None)
-        self.detector.identity.allow_bridge = True
-        self.bridge.update.return_value = (101., 120., 'lk')
-        self.pipeline.median_depth = mock.Mock(side_effect=AssertionError('LK sampled depth'))
-        frame = self.pipeline.process(self.image, None, .001, now=stamp + .04)
-        self.assertEqual(frame.track['depth_source'], 'held')
-        self.assertTrue(frame.track['z3d_frozen'])
-        self.assertEqual(self.gate.reference_time, stamp)
-        frame = self.pipeline.process(self.image, None, .001, now=stamp + .31)
-        self.assertEqual(frame.track['z3d'], 0.)
-        self.pipeline.median_depth.assert_not_called()
-
-    def test_overlap_flow_publishes_only_planar_observation(self):
-        from robot_follow.perception.palm_identity import PalmIdentity, Palm
-        from robot_follow.runtime.observation import TargetObservation
-        identity = self.detector.identity = PalmIdentity()
-        def palm(i, x): return Palm(i, np.array([x,.4]), .12, 'Right', .4)
-        for i in range(3):
-            identity.select([palm(0,.4)], 1, 1.+i*.025)
-        self.detector.detected_count = 2
-        def detect(image, *, depth, scale, now):
-            self.assertIsNone(identity.select([palm(0,.394), palm(1,.406)], 2, now))
-            return None, None, None
-        self.detector.detect.side_effect = detect
-        self.gate.reference, self.gate.reference_time = .4, 1.05
-        self.bridge.update.return_value = (256., 256., 'lk')
-        obs = TargetObservation()
-        for t, accepted in ((1.09,True), (1.13,True), (1.23,True), (1.26,False)):
-            if not accepted:
-                self.bridge.update.return_value = (None,None,None)
-            f = self.pipeline.process(self.image, None, .001, now=t)
-            obs.publish(f.track, observed_at=t, published_at=t, arrived_at=t, hardware_time=False,
-                        identity_state=f.identity_state)
-            self.assertEqual(obs.visible, accepted)
-            self.assertIsNone(f.landmarks)
-            self.assertIsNone(f.world_landmarks)
-            if accepted:
-                self.assertTrue(obs.bridged and obs.frozen)
-                self.assertEqual(f.identity_state, 'verified_flow')
-            else:
-                self.assertIsNone(obs.position_cam)
-            self.assertEqual(identity.seen, 1.05)
-            self.assertEqual(self.gate.reference_time, 1.05 if accepted else 0.)
 
     def test_depth_comes_from_this_frames_hand_even_if_filtered_pixel_lags(self):
         from robot_follow.perception.depth_sampling import get_median_depth

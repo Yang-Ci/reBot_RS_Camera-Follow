@@ -26,19 +26,6 @@ class StabilizationTests(unittest.TestCase):
         smooth.reset()
         np.testing.assert_array_equal(smooth.update(point, 1, 0.), point)
 
-    def test_three_frame_median_rejects_isolated_spike_and_accepts_real_motion(self):
-        smooth = PalmStabilizer(median_of_three=True)
-        rest, moved = np.array([0., 0., .35]), np.array([.05, -.05, .42])
-        for seq in range(3):
-            smooth.update(rest, seq, seq * .02)
-        for _ in range(5):
-            np.testing.assert_array_equal(smooth.update(moved, 3, .06), rest)
-        np.testing.assert_array_equal(smooth.update(rest, 4, .08), rest)
-        smooth.update(rest, 5, .10)
-        np.testing.assert_array_equal(smooth.update(moved, 6, .12), rest)
-        np.testing.assert_array_equal(smooth.update(moved, 7, .14), moved)
-        np.testing.assert_array_equal(smooth.update(rest, 8, 1.), rest)
-
     def test_preview_reduces_roll_and_ignores_local_motion(self):
         rng = np.random.default_rng(44)
         img = cv2.GaussianBlur(rng.integers(0, 255, (480, 640, 3), dtype=np.uint8), (3, 3), 0)

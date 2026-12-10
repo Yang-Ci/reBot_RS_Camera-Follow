@@ -60,7 +60,7 @@ from robot_follow.control.feedback import (verify_home_joint_position,
     near_limit_j2_floor, near_limit_feedback_error as near_limit_feedback_error,
     feedback_corrected_joints as feedback_corrected_joints)
 from robot_follow.perception.ir_filter import in_ir_gripper_region, ir_gripper_detection
-from robot_follow.perception.depth import DepthGate, REACQUISITION_DEPTH_MARGIN_M
+from robot_follow.perception.depth import DepthGate
 from robot_follow.perception.pipeline import HandPipeline
 from robot_follow.hardware.camera import CameraSession
 from robot_follow.perception.calibration import verify_orbbec_camera
@@ -317,7 +317,6 @@ def _run(resources):
                                 min_presence_confidence=0.3)
     elif args.camera == "gemini305":
         detector = PalmDetector(backend=args.detector_backend, lock_target=True)
-        detector.identity.max_return_depth = desired_depth + REACQUISITION_DEPTH_MARGIN_M
     else:
         detector = PalmDetector(backend=args.detector_backend)
     resources.detector = detector
@@ -578,10 +577,7 @@ def _run(resources):
                 print(f'[反馈] HOME 缓存核对失败，使用 5 Hz 逐轴反馈：{exc}', flush=True)
         try:
             paced = not cached and args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i')
-            feedback_sampler = ActualFeedbackSampler(
-                robot, hz=feedback_hz, cached=cached, paced=paced,
-                log_velocity=args.camera == 'gemini305' and diag_recorder is not None,
-            ).start()
+            feedback_sampler = ActualFeedbackSampler(robot, hz=feedback_hz, cached=cached, paced=paced).start()
             resources.feedback_sampler = feedback_sampler
             source = 'SDK 缓存' if cached else '逐轴读取' if paced else '直接读取'
             print(f'[反馈] {source}，目标 {feedback_hz:g} Hz', flush=True)

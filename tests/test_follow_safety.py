@@ -95,59 +95,6 @@ class TableGuardTests(unittest.TestCase):
 
 
 class DepthRecoveryTests(unittest.TestCase):
-    def test_305_compares_frozen_palm_with_measurement_and_blends_from_command(self):
-        gate = DepthTargetRecovery(np.array([0., 0., .35]), allow_new_position=True)
-        measurement = np.array([.023661, .132903, .311220])
-        command = np.array([.060324, .195129, .325140])
-        weak = np.array([.023470, .142571, .35])
-        gate.apply(command, 1., True, measurement=measurement)
-        self.assertEqual(gate.update(weak, True, True, 283, 1., bridged=True), 1.)
-        self.assertFalse(gate.holding)
-        # A real lateral jump still holds at the last command, not the raw palm.
-        gate.update(weak + [.10, 0., 0.], True, True, 284, 1.03)
-        self.assertTrue(gate.holding)
-        np.testing.assert_array_equal(gate.anchor, command)
-        for i in range(3):
-            w = gate.update(measurement, True, False, 285+i, 1.06+i*.03)
-        self.assertFalse(gate.holding)
-        np.testing.assert_array_equal(gate.apply(measurement, w, True, measurement=measurement), command)
-        np.testing.assert_array_equal(gate.reference, measurement)
-
-    def test_relocated_moving_palm_blends_in_after_five_distinct_measurements(self):
-        neutral = np.array([0., 0., .35])
-        gate = DepthTargetRecovery(neutral, allow_new_position=True)
-        gate.apply(neutral, 1., True)
-        start = neutral + [-.16, -.1, .02]
-        gate.update(start, True, True, 1, .01)
-        for i in range(5):
-            point = start + [i*.016, i*.007, 0.]
-            w = gate.update(point, True, False, 2+i, 1.+.04*i, measured_at=.5+.04*i)
-            if i < 4:
-                self.assertTrue(gate.holding)
-                gate.update(point, True, False, 2+i, 1.01+.04*i, measured_at=.5+.04*i)
-                self.assertTrue(gate.holding)
-        self.assertFalse(gate.holding)
-        self.assertEqual(w, 0.)
-        np.testing.assert_array_equal(gate.apply(point, w, True, measurement=point), neutral)
-
-    def test_moving_recovery_requires_continuous_trusted_depth(self):
-        neutral = np.array([0., 0., .35])
-        for fault in ('missing', 'frozen', 'bridged', 'skip', 'backwards', 'jump', 'reversal'):
-            with self.subTest(fault=fault):
-                gate = DepthTargetRecovery(neutral, allow_new_position=True)
-                p = neutral + [.16,.10,0.]
-                gate.apply(neutral, 1., True)
-                gate.update(p, True, True, 0, .01)
-                for i in range(5):
-                    point = p + [i*.018, 0., 0.]
-                    if i == 2 and fault in ('jump', 'reversal'):
-                        point = point + ([0., 0., .08] if fault == 'jump' else [-.035, 0., 0.])
-                    gate.update(point, not (fault == 'missing' and i == 2), fault == 'frozen' and i == 2,
-                                i+1+(fault == 'skip' and i>=2), .1+.04*i,
-                                bridged=fault == 'bridged' and i == 2,
-                                measured_at=.1+.04*i-(.08 if fault == 'backwards' and i == 2 else 0.))
-                self.assertTrue(gate.holding)
-
     def test_new_position_requires_stable_measured_frames_and_blends_from_neutral(self):
         neutral = np.array([0., 0., .35])
         gate = DepthTargetRecovery(neutral, allow_new_position=True)
@@ -316,36 +263,6 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
             self.observation.frozen = frozen
             self.observation.observed_at = time.monotonic()
             self.observation.sequence += 1
-
-    def test_305_weak_observations_command_only_lateral_motion(self):
-        from dataclasses import replace
-        self.stop.set()
-        self.thread.join(1)
-        self.assertFalse(self.thread.is_alive())
-        self.stop.clear()
-        self.context.stabilize_palm = True
-        rows = []
-        self.context.diag_recorder = types.SimpleNamespace(log=rows.append)
-        settings = replace(ServoSettings.from_configuration(FollowConfiguration()), kf_enable=False)
-        self.thread = threading.Thread(target=run_servo_loop, args=(self.context, settings))
-        self.thread.start()
-        self.refresh()
-        self.commands.put(True)
-        self.wait_for(lambda: self.status['active'])
-        with self.lock:
-            self.observation.position_cam = [.075, .01, .70]
-            self.observation.bridged = True
-        for _ in range(8):
-            self.refresh(frozen=True)
-            time.sleep(.025)
-        weak = [r for r in rows if r['lateral_only'] and r['qd_cmd_rad_s_1'] != '']
-        self.assertTrue(weak)
-        # Identity camera pose and Jacobian make J1/J2 lateral and J3 axial.
-        speeds = [math.hypot(r['qd_cmd_rad_s_1'], r['qd_cmd_rad_s_2']) for r in weak]
-        self.assertGreater(max(speeds), .001)
-        self.assertLessEqual(max(speeds), .040001)
-        self.assertTrue(all(abs(r['qd_cmd_rad_s_3']) < 1e-8 for r in weak))
-        self.assertTrue(all(r['qd_motor_rad_s_1'] == '' for r in weak))
 
     def test_hand_loss_keeps_follow_enabled_and_accepts_new_position(self):
         self.refresh(); self.commands.put(True)

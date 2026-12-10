@@ -29,30 +29,6 @@ class PacedFeedbackTests(unittest.TestCase):
         robot.get_current_pos.assert_not_called()
         robot.get_paced_feedback.assert_not_called()
 
-    def test_velocity_and_position_come_from_one_sdk_snapshot_per_joint(self):
-        spec = importlib.util.spec_from_file_location('cached_adapter_test', Path(__file__).resolve().parents[1] / 'rebot_adapter.py')
-        module = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {'pinocchio': types.ModuleType('pinocchio')}):
-            spec.loader.exec_module(module)
-        motors = [mock.Mock() for _ in range(7)]
-        for i, motor in enumerate(motors):
-            motor.get_state_snapshot.return_value = types.SimpleNamespace(
-                feedback_age_s=.004, state=types.SimpleNamespace(pos=i/10, vel=-i/8))
-        adapter = module.RebotAdapter.__new__(module.RebotAdapter)
-        adapter.io = types.SimpleNamespace(arm=types.SimpleNamespace(motors=motors))
-        adapter.get_command_pos = lambda: np.zeros(6)
-        sampler = ActualFeedbackSampler(adapter, hz=100, cached=True, log_velocity=True)
-        self.assertTrue(sampler.sample_once())
-        sample = sampler.snapshot()
-        np.testing.assert_allclose(sample['actual'], np.arange(6)/10)
-        np.testing.assert_allclose(sample['motor_velocity'], -np.arange(6)/8)
-        for motor in motors[:6]:
-            motor.get_state_snapshot.assert_called_once_with()
-        motors[6].get_state_snapshot.assert_not_called()
-        motors[3].get_state_snapshot.return_value.state.vel = float('nan')
-        self.assertTrue(sampler.sample_once())
-        self.assertNotIn('motor_velocity', sampler.snapshot())
-
     def test_slow_sweep_keeps_five_hz_and_ages_from_start(self):
         robot = types.SimpleNamespace(get_paced_feedback=lambda stop: (np.zeros(6), np.zeros(6)))
         sampler = ActualFeedbackSampler(robot, hz=20, paced=True)
