@@ -136,6 +136,8 @@ class Handler(SimpleHTTPRequestHandler):
             if path == '/api/robot/start':
                 if body.get('confirm_home') is not True:
                     raise ValueError('请先确认 HOME 路径、工作区和硬件急停')
+                if body.get('compliant_follow', False) is not False:
+                    raise ValueError('柔顺跟随已移除，请刷新页面后使用普通跟随')
                 kwargs = {key: body[key] for key in ('speed', 'gripper') if key in body}
                 if body.get('serial'):
                     kwargs['serial'] = body['serial']

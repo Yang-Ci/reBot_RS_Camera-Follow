@@ -274,6 +274,16 @@ class HttpSecurityTests(unittest.TestCase):
             self.assertEqual(self.request('http://127.0.0.1:8765')[0], 200)
             start.assert_called_once_with()
 
+    def test_old_dashboard_cannot_start_removed_mode(self):
+        with mock.patch.object(self.web.controller, 'start', return_value={'ok': True}) as start:
+            for value in (True, None, 'false'):
+                body = json.dumps({'confirm_home': True, 'compliant_follow': value}).encode()
+                self.assertEqual(self.request('http://127.0.0.1:8765', body=body)[0], 400)
+            start.assert_not_called()
+            body = b'{"confirm_home":true,"compliant_follow":false}'
+            self.assertEqual(self.request('http://127.0.0.1:8765', body=body)[0], 200)
+            start.assert_called_once_with()
+
     def test_motion_validation_before_start(self):
         with mock.patch.object(self.web.controller, 'start', return_value={'ok': True}) as start:
             for confirmation in (None, False, 1, 'true'):
