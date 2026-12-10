@@ -51,9 +51,14 @@ class PalmIdentity:
         self.state = 'waiting'
         self.allow_bridge = False
 
-    def _score(self, palm, dt):
-        anchor = self.target
-        predicted = anchor.xy + self.velocity * min(dt, .08)
+        self.pending = None
+        self.pending_seen = 0.
+        self.pending_count = 0
+        self.reacquired = False
+
+    @staticmethod
+    def _score(palm, anchor, dt, velocity=0.):
+        predicted = anchor.xy + velocity * min(dt, .08)
         distance = np.linalg.norm(palm.xy - predicted)
         radius = np.clip(.85 * anchor.span + min(dt, .15) * .35, .055, .18)
         ratio = palm.span / anchor.span
@@ -65,7 +70,34 @@ class PalmIdentity:
             return np.inf
         return distance / radius + .4 * abs(np.log(ratio)) + 2. * dz
 
+    def _confirm_return(self, palm, now):
+        owner, other = self.target, self.other
+        if owner.side and palm.side and owner.side != palm.side:
+            self.pending = None
+            return False
+        if self.crowded_at >= self.seen or other is not None:
+            # After a crossing, a lone survivor can be the other hand.
+            owner_dist = np.linalg.norm(palm.xy - owner.xy)
+            side_identifies_owner = (other is not None and palm.side and palm.side == owner.side
+                                     and other.side and palm.side != other.side)
+            if not side_identifies_owner and (
+                    owner_dist > max(.055, min(.18, owner.span * 1.2))
+                    or (other is None and not (palm.side and palm.side == owner.side
+                                               and owner_dist <= .055))
+                    or (other is not None and np.linalg.norm(palm.xy - other.xy) <= owner_dist + .02)):
+                self.pending = None
+                return False
+        dt = now - self.pending_seen
+        same_candidate = (self.pending is not None and 0 < dt <= .15
+                          and np.isfinite(self._score(palm, self.pending, dt)))
+        self.pending_count = self.pending_count + 1 if same_candidate else 1
+        self.pending, self.pending_seen = palm, now
+        return self.pending_count >= 3
+
     def select(self, palms, detected, now):
+        self.reacquired = False
+        if detected != 1 or len(palms) != 1:
+            self.pending = None
         self.allow_bridge = False
         if detected > 1:
             self.crowded_at = now
@@ -74,6 +106,7 @@ class PalmIdentity:
                 self.empty_since = now
             if now - self.empty_since >= .55 or self.confirmations < 3:
                 self.target = self.other = None
+                self.crowded_at = -np.inf
                 self.confirmations = 0
             self.allow_bridge = (self.target is not None and now - self.seen <= .15
                                  and now - self.crowded_at > .30 and self.state in ('locked', 'gap'))
@@ -88,13 +121,21 @@ class PalmIdentity:
         dt = now - self.seen
         if self.confirmations < 3:
             palm = palms[0]
-            if self.target is None or dt > .15 or not np.isfinite(self._score(palm, dt)):
+            if self.target is None or dt > .15 or not np.isfinite(self._score(palm, self.target, dt, self.velocity)):
                 self.confirmations = 0
                 self.velocity.fill(0.)
             self.confirmations += 1
+        elif dt > .55:
+            if (detected != 1 or len(palms) != 1 or now - self.crowded_at <= .30
+                    or not self._confirm_return(palms[0], now)):
+                self.state = 'waiting_target'
+                return None
+            palm = palms[0]
+            self.pending = None
+            self.reacquired = True
         else:
-            scores = sorted(((self._score(p, dt), p) for p in palms), key=lambda item: item[0])
-            if dt > .55 or not scores or not np.isfinite(scores[0][0]):
+            scores = sorted(((self._score(p, self.target, dt, self.velocity), p) for p in palms), key=lambda item: item[0])
+            if not scores or not np.isfinite(scores[0][0]):
                 self.state = 'waiting_target'
                 return None
             score, palm = scores[0]

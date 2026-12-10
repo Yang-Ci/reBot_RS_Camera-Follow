@@ -52,6 +52,35 @@ class PalmIdentityTests(unittest.TestCase):
         self.assertTrue(lock.allow_bridge)
         self.assertEqual(lock.select([hand(0,.43)], 1, .12), 0)
 
+    def test_solo_palm_can_return_without_continuously_emptying_the_scene(self):
+        lock = self.acquired()
+        lock.select([], 0, .12)
+        lock.select([], 0, .59)  # Empty for .47 s, but the last owner is already stale.
+        for i in range(3):
+            self.assertEqual(lock.select([hand(0, .70+i*.002)], 1, .62+i*.035),
+                             0 if i == 2 else None)
+            self.assertEqual(lock.reacquired, i == 2)
+        self.assertEqual(lock.select([hand(0, .71)], 1, .74), 0)
+        self.assertFalse(lock.reacquired)
+
+    def test_crossing_and_inconsistent_solo_frames_do_not_rearm_on_a_distractor(self):
+        lock = self.acquired()
+        lock.select([hand(0, .41), hand(1, .70)], 2, .10)
+        for i in range(25):
+            self.assertIsNone(lock.select([hand(0,.70)], 1, .17 + i*.035))
+        # Votes must be consecutive, even when the candidates both resemble the owner.
+        for t in (1.1, 1.14):
+            self.assertIsNone(lock.select([hand(0,.42)], 1, t))
+        self.assertIsNone(lock.select([], 0, 1.18))
+        for i in range(3):
+            self.assertEqual(lock.select([hand(0,.43)], 1, 1.22 + i*.035), 0 if i == 2 else None)
+
+    def test_stale_owner_confirmations_reset_on_an_unstable_candidate(self):
+        lock = self.acquired()
+        for i, x in enumerate((.40,.41,.75,.42,.42)):
+            self.assertIsNone(lock.select([hand(0, x)], 1, 1+i*.025))
+        self.assertEqual(lock.select([hand(0,.42)], 1, 1.125), 0)
+
     def test_ambiguity_suppresses_bridge_and_pinch(self):
         detector = SimpleNamespace(identity=self.acquired(), detected_count=2, world_landmarks='old')
         def detect(image, *, depth, scale, now):

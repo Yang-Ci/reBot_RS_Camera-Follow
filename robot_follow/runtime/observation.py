@@ -7,6 +7,14 @@ lock as the servo state. Times use the monotonic clock, in seconds.
 from dataclasses import dataclass, field
 
 
+IDENTITY_WAIT_MESSAGES = {
+    'waiting_target': '已检出手，等待确认原目标',
+    'ambiguous': '已检出手，目标身份不明确',
+    'waiting_single': '等待单一有效掌心',
+    'acquiring': '已检出手，正在连续确认',
+}
+
+
 @dataclass
 class TargetObservation:
     position_cam: list[float] | None = None
@@ -23,20 +31,21 @@ class TargetObservation:
     frame_id: int = 0
     frame_fields: dict = field(default_factory=dict)
 
-    def record_frame(self, track, source):
+    def record_frame(self, track, source, identity_state=''):
         """Publish diagnostic fields independently from target validity and sequence."""
         self.frame_id += 1
         self.frame_fields = {
             'frame_id': self.frame_id,
             'hand_mode': {'rgb': 'detected', 'lk': 'bridged', 'none': 'missing'}[source],
             'hand_source': source,
-            'depth_status': track.get('depth_status', '') if track else '未检测到手',
+            'depth_status': (IDENTITY_WAIT_MESSAGES.get(identity_state)
+                             or (track.get('depth_status', '') if track else '未检测到手')),
             'depth_source': track.get('depth_source', '') if track else '',
         }
 
     def publish(self, track, *, observed_at, arrived_at, published_at, hardware_time, identity_state=''):
         """Publish a valid target or mark it missing; the caller holds the lock."""
-        if identity_state in ('ambiguous', 'waiting_target', 'waiting_single', 'acquiring'):
+        if identity_state in IDENTITY_WAIT_MESSAGES:
             # Explicit identity uncertainty invalidates the coasting target, too.
             self.position_cam = None
             self.visible = self.bridged = False

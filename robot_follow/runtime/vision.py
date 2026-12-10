@@ -161,7 +161,7 @@ def run_vision(context: VisionContext):
                                     hardware_time=frame_hw_time, identity_state=hand_frame.identity_state)
                 if record_status:
                     source = 'lk' if context.observation.bridged else 'rgb' if hand_frame.pixel is not None else 'none'
-                    context.observation.record_frame(track, source)
+                    context.observation.record_frame(track, source, hand_frame.identity_state)
                     if context.resources.frame_recorder is not None:
                         u, v = hand_frame.pixel or ('', '')
                         status = context.control_status

@@ -71,6 +71,8 @@ class RuntimeBoundaryTests(unittest.TestCase):
             obs = TargetObservation()
             obs.publish(track, **times, identity_state='locked')
             obs.publish(track, **times, identity_state=state)
+            obs.record_frame(None, 'none', state)
+            self.assertNotEqual(obs.frame_fields['depth_status'], '未检测到手')
             self.assertEqual(obs.sequence, 1)
             self.assertIsNone(obs.position_cam)
             self.assertFalse(obs.visible)
