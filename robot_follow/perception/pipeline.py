@@ -116,7 +116,14 @@ class HandPipeline:
             u, v, landmarks = self.detector.detect(detection_image, depth=depth_raw, scale=depth_scale, now=now)
             if (previous is not None and identity.target is None) or identity.reacquired:
                 self.tracker = self.tracker_factory()
-                self.depth_gate.reset_reference()
+                gate = self.depth_gate
+                # A short image-plane jump need not discard a fresh, independently
+                # measured depth consistent with the reacquired RGB palm.
+                keep_depth = (identity.reacquired and gate.reference > 0 and identity.target.depth > 0
+                              and 0 <= identity.seen - gate.reference_time <= min(.15, gate.freeze_seconds)
+                              and abs(identity.target.depth - gate.reference) <= gate.max_jump)
+                if not keep_depth:
+                    gate.reset_reference()
             if identity.reacquired or (u is None and not identity.allow_bridge):
                 self.bridge.reset()
         else:

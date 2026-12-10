@@ -43,6 +43,21 @@ class HandPipelineTests(unittest.TestCase):
         self.assertFalse(frame.track['bridged'])
         self.assertAlmostEqual(frame.track['z3d'], .4)
 
+    def test_reacquisition_reuses_only_recent_matching_measured_depth(self):
+        from robot_follow.perception.palm_identity import PalmIdentity, Palm
+        identity = self.detector.identity = PalmIdentity()
+        palm = Palm(0, np.array([.5, .4]), .1, 'Right', .4)
+        identity.target = palm
+        identity.reacquired = True
+        self.detector.detect.return_value = (100., 120., None)
+        self.bridge.update.return_value = (100., 120., 'det')
+        for delay, measured, expected in ((.08,.41,.4), (.08,.60,0.), (.30,.4,0.)):
+            self.gate.reset_reference()
+            self.gate.reference, self.gate.reference_time = .4, 1.
+            identity.seen, palm.depth = 1.+delay, measured
+            frame = self.pipeline.process(self.image, None, .001, now=identity.seen)
+            self.assertAlmostEqual(frame.track['z3d'], expected)
+
     def test_supported_depth_can_recover_beyond_single_pixel_range(self):
         self.pipeline.sample_palm_interior = True
         self.pipeline.median_depth = get_median_depth

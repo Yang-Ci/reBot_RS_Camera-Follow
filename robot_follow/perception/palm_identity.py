@@ -48,6 +48,7 @@ class PalmIdentity:
         self.confirmations = 0
         self.crowded_at = -np.inf
         self.other = None
+        self.other_seen = -np.inf
         self.state = 'waiting'
         self.allow_bridge = False
 
@@ -70,33 +71,40 @@ class PalmIdentity:
             return np.inf
         return distance / radius + .4 * abs(np.log(ratio)) + 2. * dz
 
+    def _looks_like_other(self, palm, now):
+        other, owner = self.other, self.target
+        age = now - self.other_seen
+        if other is None or age > .55 or (palm.side and other.side and palm.side != other.side):
+            return False
+        d_other = np.linalg.norm(palm.xy - other.xy)
+        d_owner = np.linalg.norm(palm.xy - owner.xy)
+        return (d_other <= min(.15, max(.055, other.span + .25 * age))
+                and d_other <= d_owner + .02)
+
     def _confirm_return(self, palm, now):
-        owner, other = self.target, self.other
-        if owner.side and palm.side and owner.side != palm.side:
+        owner = self.target
+        side_matches = bool(palm.side and palm.side == owner.side)
+        depth_matches = bool(palm.depth and owner.depth and abs(palm.depth - owner.depth) <= .12)
+        near_owner = np.linalg.norm(palm.xy - owner.xy) <= max(.055, owner.span)
+        if ((palm.side and owner.side and not side_matches)
+                or not .55 <= palm.span / owner.span <= 1.8
+                or not (near_owner or side_matches or depth_matches)):
             self.pending = None
             return False
-        if self.crowded_at >= self.seen or other is not None:
-            # After a crossing, a lone survivor can be the other hand.
-            owner_dist = np.linalg.norm(palm.xy - owner.xy)
-            side_identifies_owner = (other is not None and palm.side and palm.side == owner.side
-                                     and other.side and palm.side != other.side)
-            if not side_identifies_owner and (
-                    owner_dist > max(.055, min(.18, owner.span * 1.2))
-                    or (other is None and not (palm.side and palm.side == owner.side
-                                               and owner_dist <= .055))
-                    or (other is not None and np.linalg.norm(palm.xy - other.xy) <= owner_dist + .02)):
-                self.pending = None
-                return False
+        # After a crossing require corroboration before accepting a relocated palm.
+        if now - self.crowded_at <= .30 and not near_owner and not (side_matches and depth_matches):
+            self.pending = None
+            return False
         dt = now - self.pending_seen
         same_candidate = (self.pending is not None and 0 < dt <= .15
                           and np.isfinite(self._score(palm, self.pending, dt)))
         self.pending_count = self.pending_count + 1 if same_candidate else 1
         self.pending, self.pending_seen = palm, now
-        return self.pending_count >= 3
+        return self.pending_count >= 2
 
     def select(self, palms, detected, now):
         self.reacquired = False
-        if detected != 1 or len(palms) != 1:
+        if not palms or detected != len(palms):
             self.pending = None
         self.allow_bridge = False
         if detected > 1:
@@ -125,29 +133,35 @@ class PalmIdentity:
                 self.confirmations = 0
                 self.velocity.fill(0.)
             self.confirmations += 1
-        elif dt > .55:
-            if (detected != 1 or len(palms) != 1 or now - self.crowded_at <= .30
-                    or not self._confirm_return(palms[0], now)):
-                self.state = 'waiting_target'
-                return None
-            palm = palms[0]
-            self.pending = None
-            self.reacquired = True
         else:
-            scores = sorted(((self._score(p, self.target, dt, self.velocity), p) for p in palms), key=lambda item: item[0])
-            if not scores or not np.isfinite(scores[0][0]):
+            scores = sorted(((self._score(p, self.target, dt, self.velocity), p) for p in palms),
+                            key=lambda item: item[0])
+            if not scores:
                 self.state = 'waiting_target'
                 return None
             score, palm = scores[0]
-            if ((len(scores) > 1 and scores[1][0] - score < .40)
-                    or (self.other is not None and now - self.crowded_at < .30
-                        and not (self.target.side and palm.side == self.target.side
-                                 and self.other.side and self.other.side != palm.side)
-                        and np.linalg.norm(palm.xy-self.other.xy) + .02
-                        < np.linalg.norm(palm.xy-self.target.xy))):
+            solo = detected == len(palms) == 1
+            if solo and self._looks_like_other(palm, now):
+                # Keep a continuously visible distractor excluded, even as it moves.
+                self.other, self.other_seen = palm, now
+                self.pending = None
+                self.state = 'waiting_target'
+                return None
+            if len(scores) > 1 and (not np.isfinite(score) or scores[1][0] - score < .40):
+                self.pending = None
                 self.state = 'ambiguous'
                 return None
-        if self.target is not None and .001 <= dt <= .15 and self.confirmations > 1:
+            if not solo and (detected != len(palms) or not np.isfinite(score)):
+                self.state = 'waiting_target'
+                return None
+            if (not np.isfinite(score) or dt > .55
+                    or (solo and (self.state == 'ambiguous' or self.pending is not None))):
+                if not self._confirm_return(palm, now):
+                    self.state = 'waiting_target'
+                    return None
+                self.reacquired = True
+            self.pending = None
+        if not self.reacquired and self.target is not None and .001 <= dt <= .15 and self.confirmations > 1:
             self.velocity = .5 * self.velocity + .5 * np.clip((palm.xy-self.target.xy)/dt, -1.5, 1.5)
         else:
             self.velocity.fill(0.)
@@ -155,6 +169,7 @@ class PalmIdentity:
         if self.target is not None and self.confirmations > 1 and not palm.side:
             palm.side = self.target.side
         if detected > 1:
+            self.other_seen = now
             self.other = next((p for p in palms if p.index != palm.index), None)
         self.target, self.seen = palm, now
         self.state = 'locked' if self.confirmations >= 3 else 'acquiring'

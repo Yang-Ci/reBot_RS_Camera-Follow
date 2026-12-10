@@ -58,8 +58,8 @@ class PalmIdentityTests(unittest.TestCase):
         lock.select([], 0, .59)  # Empty for .47 s, but the last owner is already stale.
         for i in range(3):
             self.assertEqual(lock.select([hand(0, .70+i*.002)], 1, .62+i*.035),
-                             0 if i == 2 else None)
-            self.assertEqual(lock.reacquired, i == 2)
+                             None if i == 0 else 0)
+            self.assertEqual(lock.reacquired, i == 1)
         self.assertEqual(lock.select([hand(0, .71)], 1, .74), 0)
         self.assertFalse(lock.reacquired)
 
@@ -69,17 +69,29 @@ class PalmIdentityTests(unittest.TestCase):
         for i in range(25):
             self.assertIsNone(lock.select([hand(0,.70)], 1, .17 + i*.035))
         # Votes must be consecutive, even when the candidates both resemble the owner.
-        for t in (1.1, 1.14):
-            self.assertIsNone(lock.select([hand(0,.42)], 1, t))
+        self.assertIsNone(lock.select([hand(0,.42)], 1, 1.14))
         self.assertIsNone(lock.select([], 0, 1.18))
         for i in range(3):
-            self.assertEqual(lock.select([hand(0,.43)], 1, 1.22 + i*.035), 0 if i == 2 else None)
+            self.assertEqual(lock.select([hand(0,.43)], 1, 1.22 + i*.035), None if i == 0 else 0)
 
     def test_stale_owner_confirmations_reset_on_an_unstable_candidate(self):
         lock = self.acquired()
-        for i, x in enumerate((.40,.41,.75,.42,.42)):
+        for i, x in enumerate((.40,.75,.42,.75,.42)):
             self.assertIsNone(lock.select([hand(0, x)], 1, 1+i*.025))
         self.assertEqual(lock.select([hand(0,.42)], 1, 1.125), 0)
+
+    def test_relocated_solo_matches_on_second_frame_after_a_second_hand_was_seen(self):
+        lock = self.acquired()
+        lock.select([hand(0,.40), hand(1,.78)], 2, .08)
+        self.assertIsNone(lock.select([hand(0,.13)], 1, .12))
+        self.assertEqual(lock.select([hand(0,.14)], 1, .16), 0)
+        self.assertTrue(lock.reacquired)
+
+    def test_clear_owner_can_return_while_two_hands_remain_visible(self):
+        lock = self.acquired()
+        frame = [hand(0,.80,'Left'), hand(1,.41)]
+        self.assertIsNone(lock.select(frame, 2, .70))
+        self.assertEqual(lock.select(frame, 2, .74), 1)
 
     def test_ambiguity_suppresses_bridge_and_pinch(self):
         detector = SimpleNamespace(identity=self.acquired(), detected_count=2, world_landmarks='old')
