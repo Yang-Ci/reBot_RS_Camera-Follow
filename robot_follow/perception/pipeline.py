@@ -23,6 +23,8 @@ class HandFrame:
     world_landmarks: Any = None
     detected_hands: int | None = None
     identity_state: str = ''
+    identity_reason: str = ''
+    candidates: tuple = ()
 
 
 class HandPipeline:
@@ -182,4 +184,5 @@ class HandPipeline:
                 track['depth_source'] = 'held'
         world = getattr(self.detector, 'world_landmarks', None) if landmarks is not None else None
         return HandFrame(track, landmarks, detection_finished, (u, v) if u is not None else None, world,
-                         self.detector.detected_count if identity else None, identity.state if identity else '')
+                         self.detector.detected_count if identity else None, identity.state if identity else '',
+                         identity.reason if identity else '', identity.frame_candidates if identity else ())

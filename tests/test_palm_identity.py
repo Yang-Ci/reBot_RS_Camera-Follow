@@ -33,6 +33,24 @@ class PalmIdentityTests(unittest.TestCase):
         for i in range(3):
             self.assertEqual(lock.select([hand(0, .74)], 1, 2.+.02*i), 0 if i==2 else None)
 
+    def test_owner_can_cross_second_palms_pixel_at_a_distinct_depth(self):
+        lock = self.acquired()
+        lock.select([hand(0, .41), hand(1, .46, z=.64)], 2, .08)
+        self.assertEqual(lock.select([hand(0,.45,z=.41)], 1, .12), 0)
+        self.assertEqual(lock.other_seen, .08)
+        self.assertFalse(lock.reacquired)
+
+    def test_ambiguous_solo_never_overwrites_the_rival_and_clears_on_separation(self):
+        lock = self.acquired()
+        lock.select([hand(0,.40), hand(1,.49)], 2, .08)
+        for i in range(35):
+            self.assertIsNone(lock.select([hand(0,.445)], 1, .12+i*.03))
+            self.assertEqual(lock.reason, 'overlap')
+            self.assertEqual(lock.other_seen, .08)
+            self.assertEqual(lock.other.xy[0], .49)
+        self.assertIsNone(lock.select([hand(0,.40)], 1, 1.18))
+        self.assertEqual(lock.select([hand(0,.40)], 1, 1.21), 0)
+
     def test_ambiguous_crossing_depth_and_handedness(self):
         lock = self.acquired()
         self.assertIsNone(lock.select([hand(0, .39), hand(1, .41)], 2, .06))

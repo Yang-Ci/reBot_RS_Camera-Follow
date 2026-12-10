@@ -32,7 +32,7 @@ DIAG_FIELDS = [
 
 HAND_FRAME_FIELDS = ("detected_hands", "identity_state", "frame_id", "obs_time", "hand_mode", "hand_source", "u", "v",
                      "depth_center_m", "depth_raw_m", "depth_source", "depth_status",
-                     "following", "motion_at_capture", "motion_detail")
+                     "following", "motion_at_capture", "motion_detail", "identity_reason", "candidate_palms")
 
 
 class DiagnosticRecorder:

@@ -49,6 +49,9 @@ class PalmIdentity:
         self.crowded_at = -np.inf
         self.other = None
         self.other_seen = -np.inf
+        self.overlap_at = -np.inf
+        self.frame_candidates = ()
+        self.reason = ''
         self.state = 'waiting'
         self.allow_bridge = False
 
@@ -71,15 +74,24 @@ class PalmIdentity:
             return np.inf
         return distance / radius + .4 * abs(np.log(ratio)) + 2. * dz
 
-    def _looks_like_other(self, palm, now):
+    def _solo_conflict(self, palm, now, owner_score):
         other, owner = self.other, self.target
         age = now - self.other_seen
-        if other is None or age > .55 or (palm.side and other.side and palm.side != other.side):
-            return False
+        if other is None or (age > .55 and now - self.overlap_at > .15):
+            return ''
         d_other = np.linalg.norm(palm.xy - other.xy)
         d_owner = np.linalg.norm(palm.xy - owner.xy)
-        return (d_other <= min(.15, max(.055, other.span + .25 * age))
-                and d_other <= d_owner + .02)
+        if (d_other > min(.15, max(.055, other.span + .25 * age)) or d_other > d_owner + .02
+                or (palm.side and other.side and palm.side != other.side)):
+            return ''
+        # The pixel can pass across the other palm's last position. Compare
+        # shape, depth and predicted owner motion before assigning that identity.
+        other_score = self._score(palm, other, age)
+        if np.isfinite(owner_score) and owner_score + .40 < other_score:
+            return ''
+        if np.isfinite(other_score) and other_score + .40 < owner_score:
+            return 'other_hand'
+        return 'overlap'
 
     def _confirm_return(self, palm, now):
         owner = self.target
@@ -104,6 +116,8 @@ class PalmIdentity:
 
     def select(self, palms, detected, now):
         self.reacquired = False
+        self.frame_candidates = tuple(palms)
+        self.reason = ''
         if not palms or detected != len(palms):
             self.pending = None
         self.allow_bridge = False
@@ -141,11 +155,16 @@ class PalmIdentity:
                 return None
             score, palm = scores[0]
             solo = detected == len(palms) == 1
-            if solo and self._looks_like_other(palm, now):
-                # Keep a continuously visible distractor excluded, even as it moves.
-                self.other, self.other_seen = palm, now
+            conflict = self._solo_conflict(palm, now, score) if solo else ''
+            if conflict:
+                self.reason = conflict
+                if conflict == 'other_hand':
+                    self.other, self.other_seen = palm, now
+                else:
+                    # A tie supplies no evidence for moving either identity's anchor.
+                    self.overlap_at = now
                 self.pending = None
-                self.state = 'waiting_target'
+                self.state = 'ambiguous' if conflict == 'overlap' else 'waiting_target'
                 return None
             if len(scores) > 1 and (not np.isfinite(score) or scores[1][0] - score < .40):
                 self.pending = None
@@ -157,6 +176,7 @@ class PalmIdentity:
             if (not np.isfinite(score) or dt > .55
                     or (solo and (self.state == 'ambiguous' or self.pending is not None))):
                 if not self._confirm_return(palm, now):
+                    self.reason = 'confirm_next_frame' if self.pending is not None else 'owner_mismatch'
                     self.state = 'waiting_target'
                     return None
                 self.reacquired = True
@@ -168,6 +188,7 @@ class PalmIdentity:
         # Carry reliable handedness across frames with weak classification.
         if self.target is not None and self.confirmations > 1 and not palm.side:
             palm.side = self.target.side
+        self.overlap_at = -np.inf
         if detected > 1:
             self.other_seen = now
             self.other = next((p for p in palms if p.index != palm.index), None)
