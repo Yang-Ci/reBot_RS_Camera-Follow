@@ -24,6 +24,7 @@ import cv2
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
+from robot_follow.perception.palm_identity import PalmIdentity, candidates
 from robot_follow.perception.depth_sampling import (DEPTH_PATCH, MAX_DEPTH_M,
                                                     MIN_DEPTH_M, get_median_depth)
 
@@ -41,6 +42,7 @@ MODEL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.pat
                           "config", "hand_landmarker.task")
 
 
+
 class PalmDetector:
     """MediaPipe 手掌检测器（VIDEO 模式，利用跨帧跟踪更稳）
 
@@ -50,13 +52,15 @@ class PalmDetector:
     """
 
     def __init__(self, backend="auto", min_detection_confidence=MIN_DETECTION_CONFIDENCE,
-                 min_presence_confidence=0.5):
+                 min_presence_confidence=0.5, lock_target=False):
         if not os.path.exists(MODEL_PATH):
             raise FileNotFoundError(
                 f"未找到模型文件 {MODEL_PATH}\n"
                 "请下载 hand_landmarker.task 放到 config/ 目录：\n"
                 "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
                 "hand_landmarker/float16/1/hand_landmarker.task")
+        self.identity = PalmIdentity() if lock_target else None
+        self.detected_count = 0
         self.min_detection_confidence = min_detection_confidence
         self.min_presence_confidence = min_presence_confidence
         backend = str(backend).lower()
@@ -82,13 +86,13 @@ class PalmDetector:
             base_options=mp_python.BaseOptions(
                 model_asset_path=MODEL_PATH, delegate=delegate),
             running_mode=mp_vision.RunningMode.VIDEO,
-            num_hands=NUM_HANDS,
+            num_hands=2 if self.identity is not None else NUM_HANDS,
             min_hand_detection_confidence=self.min_detection_confidence,
             min_hand_presence_confidence=self.min_presence_confidence,
             min_tracking_confidence=MIN_TRACKING_CONFIDENCE)
         return mp_vision.HandLandmarker.create_from_options(options)
 
-    def detect(self, color_bgr):
+    def detect(self, color_bgr, *, depth=None, scale=0., now=None):
         """
         返回掌心像素坐标 (u, v) 和全部关键点；未检测到返回 (None, None, None)
         """
@@ -97,12 +101,18 @@ class PalmDetector:
         # VIDEO 模式要求严格递增；同一毫秒内的连续帧也需要不同的时间戳。
         self._timestamp_ms = max(self._timestamp_ms + 1, int(time.monotonic() * 1000))
         result = self.detector.detect_for_video(mp_image, self._timestamp_ms)
-        self.world_landmarks = result.hand_world_landmarks[0] if result.hand_world_landmarks else None
-
-        if not result.hand_landmarks:
+        self.world_landmarks = None
+        self.detected_count = len(result.hand_landmarks)
+        index = 0 if self.detected_count else None
+        if self.identity is not None:
+            palms = candidates(result, color_bgr.shape[:2], depth, scale)
+            index = self.identity.select(palms, self.detected_count,
+                                         time.monotonic() if now is None else now)
+        if index is None:
             return None, None, None
-
-        landmarks = result.hand_landmarks[0]
+        if index < len(result.hand_world_landmarks):
+            self.world_landmarks = result.hand_world_landmarks[index]
+        landmarks = result.hand_landmarks[index]
         h, w = color_bgr.shape[:2]
         lm = landmarks[PALM_LANDMARK_ID]
         u, v = int(lm.x * w), int(lm.y * h)

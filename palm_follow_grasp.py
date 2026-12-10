@@ -315,6 +315,8 @@ def _run(resources):
         detector = PalmDetector(backend=args.detector_backend,
                                 min_detection_confidence=0.3,
                                 min_presence_confidence=0.3)
+    elif args.camera == "gemini305":
+        detector = PalmDetector(backend=args.detector_backend, lock_target=True)
     else:
         detector = PalmDetector(backend=args.detector_backend)
     resources.detector = detector

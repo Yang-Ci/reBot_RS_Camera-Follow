@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from robot_follow.perception.depth import DepthGate, PALM_CLUSTER_SPREAD_M, REACQUISITION_DEPTH_MARGIN_M
+from robot_follow.perception.palm_identity import PalmIdentity
 from robot_follow.perception.ir_filter import in_ir_gripper_region, ir_gripper_detection
 from robot_follow.perception.gripper_mask import GripperMask
 
@@ -20,6 +21,8 @@ class HandFrame:
     detection_finished: float
     pixel: tuple | None = None
     world_landmarks: Any = None
+    detected_hands: int | None = None
+    identity_state: str = ''
 
 
 class HandPipeline:
@@ -96,6 +99,8 @@ class HandPipeline:
         self.depth_gate.reset_reference()
         self.depth_gate.depth_filter = depth_filter
         self.bridge.reset()
+        if isinstance(getattr(self.detector, 'identity', None), PalmIdentity):
+            self.detector.identity = PalmIdentity()
         self.tracker = self.tracker_factory()
 
     def process(self, color_image, depth_raw, depth_scale, now: float | None = None) -> HandFrame:
@@ -105,7 +110,18 @@ class HandPipeline:
             if self.gripper_mask is None or (self.gripper_mask.width, self.gripper_mask.height) != (w, h):
                 self.gripper_mask = GripperMask(w, h)
             detection_image = self.gripper_mask.apply_rgb(detection_image)
-        u, v, landmarks = self.detector.detect(detection_image)
+        identity = getattr(self.detector, 'identity', None)
+        if isinstance(identity, PalmIdentity):
+            previous = identity.target
+            u, v, landmarks = self.detector.detect(detection_image, depth=depth_raw, scale=depth_scale, now=now)
+            if previous is not None and identity.target is None:
+                self.tracker = self.tracker_factory()
+                self.depth_gate.reset_reference()
+            if u is None and not identity.allow_bridge:
+                self.bridge.reset()
+        else:
+            identity = None
+            u, v, landmarks = self.detector.detect(detection_image)
         if self.gripper_mask is not None and self.gripper_mask.contains(u, v):
             u, v, landmarks = None, None, None
             self.bridge.reset()
@@ -154,4 +170,5 @@ class HandPipeline:
             track['depth_center_m'] = center_depth
             track['depth_source'] = 'palm_interior' if palm_supported else 'center' if center_depth > 0 else ''
         world = getattr(self.detector, 'world_landmarks', None) if landmarks is not None else None
-        return HandFrame(track, landmarks, detection_finished, (u, v) if u is not None else None, world)
+        return HandFrame(track, landmarks, detection_finished, (u, v) if u is not None else None, world,
+                         self.detector.detected_count if identity else None, identity.state if identity else '')

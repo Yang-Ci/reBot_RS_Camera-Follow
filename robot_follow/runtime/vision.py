@@ -170,6 +170,7 @@ def run_vision(context: VisionContext):
                                 status.get('motion_mode', 'hold') if following else 'paused')
                         context.resources.frame_recorder.log({
                             **context.observation.frame_fields, 'obs_time': frame_obs_time, 'u': u, 'v': v,
+                            'detected_hands': hand_frame.detected_hands, 'identity_state': hand_frame.identity_state,
                             'depth_center_m': track.get('depth_center_m', '') if track else '',
                             'depth_raw_m': track.get('depth_raw_m', '') if track else '',
                             'following': int(following), 'motion_at_capture': 'no_arm' if context.robot is None else mode,
