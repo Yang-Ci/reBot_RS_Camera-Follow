@@ -102,7 +102,7 @@ class HandPipeline:
         self.depth_gate.depth_filter = depth_filter
         self.bridge.reset()
         if isinstance(getattr(self.detector, 'identity', None), PalmIdentity):
-            self.detector.identity = PalmIdentity()
+            self.detector.identity = PalmIdentity(max_return_depth=self.detector.identity.max_return_depth)
         self.tracker = self.tracker_factory()
 
     def process(self, color_image, depth_raw, depth_scale, now: float | None = None) -> HandFrame:

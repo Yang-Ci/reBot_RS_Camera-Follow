@@ -105,6 +105,34 @@ class PalmIdentityTests(unittest.TestCase):
         self.assertEqual(lock.select([hand(0,.14)], 1, .16), 0)
         self.assertTrue(lock.reacquired)
 
+    def test_return_at_new_depth_with_same_physical_span(self):
+        for with_rival in (False, True):
+            lock = self.acquired()
+            lock.max_return_depth = .60
+            # At twice the distance, the same palm occupies half the image span.
+            lock.target.span, lock.target.depth = .16, .24
+            for i in range(3):
+                p = hand(1 if with_rival else 0, .48, z=.54)
+                p.span = .072
+                frame = [hand(0,.14,'Left'), p] if with_rival else [p]
+                selected = lock.select(frame, len(frame), .7+i*.04)
+                self.assertEqual(selected, p.index if i == 2 else None)
+            self.assertTrue(lock.reacquired)
+
+    def test_scaled_match_rejects_unverified_or_competing_candidates(self):
+        for side, z, span, rival_side in (
+                ('',.54,.072,None), ('Right',0.,.072,None),
+                ('Right',.8,.048,None), ('Right',.54,.034,None),
+                ('Right',.54,.072,'Right'), ('Right',.54,.072,'')):
+            lock = self.acquired()
+            lock.max_return_depth = .60
+            lock.target.span, lock.target.depth = .16,.24
+            for i in range(5):
+                p = hand(0,.67,side,z)
+                p.span = span
+                frame = [p] if rival_side is None else [p, hand(1,.75,rival_side,z)]
+                self.assertIsNone(lock.select(frame,len(frame),.7+i*.04))
+
     def test_clear_owner_can_return_while_two_hands_remain_visible(self):
         lock = self.acquired()
         frame = [hand(0,.80,'Left'), hand(1,.41)]

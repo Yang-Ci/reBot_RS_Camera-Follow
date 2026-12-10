@@ -43,7 +43,8 @@ class PalmIdentity:
     flow_window_s = .20
     solo_return_delay = .25
 
-    def __init__(self):
+    def __init__(self, *, max_return_depth=0.):
+        self.max_return_depth = max_return_depth
         self.target = None
         self.velocity = np.zeros(2)
         self.seen = 0.
@@ -123,7 +124,16 @@ class PalmIdentity:
             return 'other_hand'
         return 'overlap'
 
-    def _confirm_return(self, palm, now, *, solo):
+    def _matches_physical_size(self, palm):
+        owner = self.target
+        if not (palm.side and palm.side == owner.side and owner.depth > 0
+                and 0 < palm.depth <= self.max_return_depth):
+            return False
+        # Apparent span scales inversely with range for a similar hand pose.
+        scale = (palm.span * palm.depth) / (owner.span * owner.depth)
+        return .75 <= scale <= 1.33
+
+    def _confirm_return(self, palm, now, *, solo, scaled_return=False):
         owner = self.target
         side_matches = bool(palm.side and palm.side == owner.side)
         depth_matches = bool(palm.depth and owner.depth and abs(palm.depth - owner.depth) <= .12)
@@ -134,12 +144,12 @@ class PalmIdentity:
         solo_return = (side_conflict and solo and now - self.seen >= self.solo_return_delay
                        and now - self.crowded_at >= self.solo_return_delay and depth_matches)
         if ((side_conflict and not solo_return)
-                or not .55 <= palm.span / owner.span <= 1.8
+                or (not scaled_return and not .55 <= palm.span / owner.span <= 1.8)
                 or not (near_owner or side_matches or depth_matches)):
             self.pending = None
             return False
         # After a crossing require corroboration before accepting a relocated palm.
-        if now - self.crowded_at <= .30 and not near_owner and not (side_matches and depth_matches):
+        if now - self.crowded_at <= .30 and not near_owner and not (scaled_return or (side_matches and depth_matches)):
             self.pending = None
             return False
         dt = now - self.pending_seen
@@ -147,7 +157,7 @@ class PalmIdentity:
                           and np.isfinite(self._score(palm, self.pending, dt)))
         self.pending_count = self.pending_count + 1 if same_candidate else 1
         self.pending, self.pending_seen = palm, now
-        return self.pending_count >= (3 if solo_return else 2)
+        return self.pending_count >= (3 if solo_return or scaled_return else 2)
 
     def select(self, palms, detected, now):
         self.reacquired = False
@@ -201,16 +211,25 @@ class PalmIdentity:
                 self.pending = None
                 self.state = 'ambiguous' if conflict == 'overlap' else 'waiting_target'
                 return None
-            if len(scores) > 1 and (not np.isfinite(score) or scores[1][0] - score < .40):
+            scaled_return = False
+            if (not np.isfinite(score) and dt >= .55 and detected == len(palms) and
+                    (not solo or not .55 <= palm.span / self.target.span <= 1.8)):
+                # With two hands, require an explicit opposite label on every rival.
+                matches = [p for p in palms if self._matches_physical_size(p)
+                           and (solo or all(q is p or (q.side and q.side != p.side) for q in palms))]
+                if len(matches) == 1:
+                    palm = matches[0]
+                    scaled_return = True
+            if not scaled_return and len(scores) > 1 and (not np.isfinite(score) or scores[1][0] - score < .40):
                 self.pending = None
                 self.state = 'ambiguous'
                 return None
-            if not solo and (detected != len(palms) or not np.isfinite(score)):
+            if not solo and not scaled_return and (detected != len(palms) or not np.isfinite(score)):
                 self.state = 'waiting_target'
                 return None
             if (not np.isfinite(score) or dt > .55
                     or (solo and (self.state == 'ambiguous' or self.pending is not None))):
-                if not self._confirm_return(palm, now, solo=solo):
+                if not self._confirm_return(palm, now, solo=solo, scaled_return=scaled_return):
                     self.reason = 'confirm_next_frame' if self.pending is not None else 'owner_mismatch'
                     self.state = 'waiting_target'
                     return None

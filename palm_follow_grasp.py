@@ -60,7 +60,7 @@ from robot_follow.control.feedback import (verify_home_joint_position,
     near_limit_j2_floor, near_limit_feedback_error as near_limit_feedback_error,
     feedback_corrected_joints as feedback_corrected_joints)
 from robot_follow.perception.ir_filter import in_ir_gripper_region, ir_gripper_detection
-from robot_follow.perception.depth import DepthGate
+from robot_follow.perception.depth import DepthGate, REACQUISITION_DEPTH_MARGIN_M
 from robot_follow.perception.pipeline import HandPipeline
 from robot_follow.hardware.camera import CameraSession
 from robot_follow.perception.calibration import verify_orbbec_camera
@@ -317,6 +317,7 @@ def _run(resources):
                                 min_presence_confidence=0.3)
     elif args.camera == "gemini305":
         detector = PalmDetector(backend=args.detector_backend, lock_target=True)
+        detector.identity.max_return_depth = desired_depth + REACQUISITION_DEPTH_MARGIN_M
     else:
         detector = PalmDetector(backend=args.detector_backend)
     resources.detector = detector
