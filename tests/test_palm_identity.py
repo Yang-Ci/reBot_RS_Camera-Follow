@@ -52,6 +52,48 @@ class PalmIdentityTests(unittest.TestCase):
         self.assertTrue(lock.allow_bridge)
         self.assertEqual(lock.select([hand(0,.43)], 1, .12), 0)
 
+    def test_moving_known_competitor_is_excluded_across_timeout(self):
+        lock = self.acquired()
+        lock.select([hand(0,.40),hand(1,.62,'Left')], 2, .08)
+        for i in range(40):
+            x = min(.94, .62+i*.02)
+            self.assertIsNone(lock.select([hand(0,x,'Left')], 1, .12+i*.04))
+        for i in range(3):
+            self.assertEqual(lock.select([hand(0,.45)], 1, 1.8+i*.04), 0 if i==2 else None)
+
+    def test_stale_target_can_relock_on_three_fresh_uncontested_frames(self):
+        lock = self.acquired()
+        for t in (.32, .48):
+            self.assertIsNone(lock.select([], 0, t))
+        # The operator returns at a different image position without .55 s of empty scene.
+        for i, x in enumerate((.66,.68,.70)):
+            self.assertEqual(lock.select([hand(0,x)], 1, .62+i*.04), 0 if i==2 else None)
+            self.assertEqual(lock.reacquired, i==2)
+        self.assertFalse(np.any(lock.velocity))
+        self.assertEqual(lock.select([hand(0,.71)], 1, .74), 0)
+        self.assertFalse(lock.reacquired)
+
+    def test_missing_multiple_changed_or_repeated_observations_restart_votes(self):
+        for kind in ('missing', 'multiple', 'changed', 'repeated'):
+            lock = self.acquired()
+            for t in (.8,.84):
+                self.assertIsNone(lock.select([hand(0,.65)], 1, t))
+            if kind == 'multiple':
+                self.assertIsNone(lock.select([hand(0,.65), hand(1,.62)], 2, .88))
+                t = 1.24
+            elif kind == 'missing':
+                self.assertIsNone(lock.select([], 0, .88))
+                t = .92
+            elif kind == 'changed':
+                self.assertIsNone(lock.select([hand(0,.92)], 1, .88))
+                t = .92
+            else:
+                for _ in range(5):
+                    self.assertIsNone(lock.select([hand(0,.65)], 1, .84))
+                t = 1.04
+            for i in range(3):
+                self.assertEqual(lock.select([hand(0,.65)], 1, t+i*.04), 0 if i==2 else None)
+
     def test_ambiguity_suppresses_bridge_and_pinch(self):
         detector = SimpleNamespace(identity=self.acquired(), detected_count=2, world_landmarks='old')
         def detect(image, *, depth, scale, now):

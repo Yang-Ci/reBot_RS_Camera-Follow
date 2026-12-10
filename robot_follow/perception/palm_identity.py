@@ -50,10 +50,14 @@ class PalmIdentity:
         self.other = None
         self.state = 'waiting'
         self.allow_bridge = False
+        self.reacquired = False
+        self.candidate = None
+        self.candidate_time = 0.
+        self.votes = 0
 
-    def _score(self, palm, dt):
-        anchor = self.target
-        predicted = anchor.xy + self.velocity * min(dt, .08)
+    @staticmethod
+    def _score(palm, anchor, dt, velocity=0.):
+        predicted = anchor.xy + velocity * min(dt, .08)
         distance = np.linalg.norm(palm.xy - predicted)
         radius = np.clip(.85 * anchor.span + min(dt, .15) * .35, .055, .18)
         ratio = palm.span / anchor.span
@@ -65,7 +69,30 @@ class PalmIdentity:
             return np.inf
         return distance / radius + .4 * abs(np.log(ratio)) + 2. * dz
 
+    def _track_other(self, palm):
+        other = self.other
+        if other is None or not np.isfinite(self._score(palm, other, .15)):
+            return False
+        if np.linalg.norm(palm.xy - other.xy) > np.linalg.norm(palm.xy - self.target.xy) + .02:
+            return False
+        self.other = palm
+        self.candidate = None
+        return True
+
+    def _confirm_solo(self, palm, now):
+        if self._track_other(palm):
+            return False
+        dt = now - self.candidate_time
+        same = (self.candidate is not None and 0 < dt <= .15 and
+                np.isfinite(self._score(palm, self.candidate, dt)))
+        self.votes = self.votes + 1 if same else 1
+        self.candidate, self.candidate_time = palm, now
+        return self.votes >= 3
+
     def select(self, palms, detected, now):
+        self.reacquired = False
+        if detected != 1 or len(palms) != 1:
+            self.candidate = None
         self.allow_bridge = False
         if detected > 1:
             self.crowded_at = now
@@ -88,13 +115,23 @@ class PalmIdentity:
         dt = now - self.seen
         if self.confirmations < 3:
             palm = palms[0]
-            if self.target is None or dt > .15 or not np.isfinite(self._score(palm, dt)):
+            if self.target is None or dt > .15 or not np.isfinite(self._score(palm, self.target, dt, self.velocity)):
                 self.confirmations = 0
                 self.velocity.fill(0.)
             self.confirmations += 1
+        elif dt > .55:
+            if (detected != 1 or len(palms) != 1 or now - self.crowded_at <= .30
+                    or not self._confirm_solo(palms[0], now)):
+                self.state = 'waiting_target'
+                return None
+            palm = palms[0]
+            self.reacquired = True
+            self.candidate = None
         else:
-            scores = sorted(((self._score(p, dt), p) for p in palms), key=lambda item: item[0])
-            if dt > .55 or not scores or not np.isfinite(scores[0][0]):
+            scores = sorted(((self._score(p, self.target, dt, self.velocity), p) for p in palms), key=lambda item: item[0])
+            if not scores or not np.isfinite(scores[0][0]):
+                if detected == len(palms) == 1:
+                    self._track_other(palms[0])
                 self.state = 'waiting_target'
                 return None
             score, palm = scores[0]
@@ -111,10 +148,12 @@ class PalmIdentity:
         else:
             self.velocity.fill(0.)
         # Carry reliable handedness across frames with weak classification.
-        if self.target is not None and self.confirmations > 1 and not palm.side:
+        if not self.reacquired and self.target is not None and self.confirmations > 1 and not palm.side:
             palm.side = self.target.side
         if detected > 1:
             self.other = next((p for p in palms if p.index != palm.index), None)
+        elif now - self.crowded_at > .55:
+            self.other = None
         self.target, self.seen = palm, now
         self.state = 'locked' if self.confirmations >= 3 else 'acquiring'
         return palm.index if self.state == 'locked' else None

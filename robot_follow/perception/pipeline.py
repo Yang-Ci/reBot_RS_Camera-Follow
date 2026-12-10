@@ -114,10 +114,10 @@ class HandPipeline:
         if isinstance(identity, PalmIdentity):
             previous = identity.target
             u, v, landmarks = self.detector.detect(detection_image, depth=depth_raw, scale=depth_scale, now=now)
-            if previous is not None and identity.target is None:
+            if identity.reacquired or (previous is not None and identity.target is None):
                 self.tracker = self.tracker_factory()
                 self.depth_gate.reset_reference()
-            if u is None and not identity.allow_bridge:
+            if identity.reacquired or (u is None and not identity.allow_bridge):
                 self.bridge.reset()
         else:
             identity = None

@@ -43,6 +43,30 @@ class HandPipelineTests(unittest.TestCase):
         self.assertFalse(frame.track['bridged'])
         self.assertAlmostEqual(frame.track['z3d'], .4)
 
+    def test_confirmed_return_establishes_depth_from_the_new_palm(self):
+        from robot_follow.perception.palm_identity import Palm, PalmIdentity
+        identity = self.detector.identity = PalmIdentity()
+        self.detector.detected_count = 1
+        def detect(image, *, depth, scale, now):
+            x = .4 if now < 1.5 else .7
+            palm = Palm(0, np.array([x,.4]), .12, 'Right', .4)
+            if identity.select([palm],1,now) is None:
+                return None,None,None
+            return x*640,256,None
+        self.detector.detect.side_effect = detect
+        self.bridge.update.side_effect = lambda img, uv: (*uv, 'det') if uv else (None,None,None)
+        for i in range(8):
+            first = self.pipeline.process(self.image, None, .001, 1+i*.03)
+        self.assertEqual(first.track['z3d'], .4)
+        tracker = self.pipeline.tracker
+        for i in range(7):
+            frame = self.pipeline.process(self.image, None, .001, 2+i*.03)
+            if i < 2:
+                self.assertIsNone(frame.pixel)
+            else:
+                self.assertIsNot(tracker,self.pipeline.tracker)
+                self.assertEqual(frame.track['z3d'], .4 if i == 6 else 0.)
+
     def test_supported_depth_can_recover_beyond_single_pixel_range(self):
         self.pipeline.sample_palm_interior = True
         self.pipeline.median_depth = get_median_depth
