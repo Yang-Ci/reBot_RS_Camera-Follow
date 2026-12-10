@@ -128,7 +128,7 @@ class HandPipeline:
                 if not keep_depth:
                     gate.reset_reference()
             decision_time = time.monotonic() if now is None else now
-            verify_flow = (u is None and decision_time - identity.seen <= .12
+            verify_flow = (u is None and 0 <= decision_time - identity.seen <= identity.flow_window_s
                            and self.detector.detected_count == len(identity.frame_candidates)
                            and ((identity.state == 'ambiguous' and len(identity.frame_candidates) == 2)
                                 or (identity.state == 'waiting_target' and identity.reason in

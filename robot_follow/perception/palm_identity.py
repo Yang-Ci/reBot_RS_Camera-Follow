@@ -40,6 +40,9 @@ def candidates(result, shape, depth, scale):
 
 class PalmIdentity:
     """Require one unambiguous hand to acquire, then follow its local trajectory."""
+    flow_window_s = .20
+    solo_return_delay = .25
+
     def __init__(self):
         self.target = None
         self.velocity = np.zeros(2)
@@ -79,7 +82,7 @@ class PalmIdentity:
         owner = self.target
         age = now - self.seen
         palms = self.frame_candidates
-        if owner is None or not 0 <= age <= .12 or not owner.depth or not palms:
+        if owner is None or not 0 <= age <= self.flow_window_s or not owner.depth or not palms:
             return False
         if len(palms) == 1 and now - self.crowded_at <= .30:
             if self.reason != 'confirm_next_frame' or not owner.side or palms[0].side != owner.side:
@@ -92,13 +95,13 @@ class PalmIdentity:
         # This does not assign landmarks, a new identity, or an axial target.
         if len(palms) == 2:
             a, b = palms
-            if (np.linalg.norm(a.xy - b.xy) > .04 or abs(a.depth - b.depth) > .025
+            if (np.linalg.norm(a.xy - b.xy) > .05 or abs(a.depth - b.depth) > .04
                     or (a.side and b.side and a.side != b.side)
                     or (owner.side and any(p.side and p.side != owner.side for p in palms))):
                 return False
-        return all(p.depth > 0 and abs(p.depth - owner.depth) <= .06
+        return all(p.depth > 0 and abs(p.depth - owner.depth) <= .08
                    and .65 <= p.span / owner.span <= 1.55
-                   and np.linalg.norm(p.xy - xy) <= min(.04, .35 * owner.span)
+                   and np.linalg.norm(p.xy - xy) <= min(.05, .45 * owner.span)
                    for p in palms)
 
     def _solo_conflict(self, palm, now, owner_score):
@@ -120,12 +123,17 @@ class PalmIdentity:
             return 'other_hand'
         return 'overlap'
 
-    def _confirm_return(self, palm, now):
+    def _confirm_return(self, palm, now, *, solo):
         owner = self.target
         side_matches = bool(palm.side and palm.side == owner.side)
         depth_matches = bool(palm.depth and owner.depth and abs(palm.depth - owner.depth) <= .12)
         near_owner = np.linalg.norm(palm.xy - owner.xy) <= max(.055, owner.span)
-        if ((palm.side and owner.side and not side_matches)
+        side_conflict = bool(palm.side and owner.side and not side_matches)
+        # A left/right classification can flip when the palm turns. Once the
+        # old track has expired, allow a consistent solo candidate at similar depth.
+        solo_return = (side_conflict and solo and now - self.seen >= self.solo_return_delay
+                       and now - self.crowded_at >= self.solo_return_delay and depth_matches)
+        if ((side_conflict and not solo_return)
                 or not .55 <= palm.span / owner.span <= 1.8
                 or not (near_owner or side_matches or depth_matches)):
             self.pending = None
@@ -139,7 +147,7 @@ class PalmIdentity:
                           and np.isfinite(self._score(palm, self.pending, dt)))
         self.pending_count = self.pending_count + 1 if same_candidate else 1
         self.pending, self.pending_seen = palm, now
-        return self.pending_count >= 2
+        return self.pending_count >= (3 if solo_return else 2)
 
     def select(self, palms, detected, now):
         self.reacquired = False
@@ -157,7 +165,7 @@ class PalmIdentity:
                 self.target = self.other = None
                 self.crowded_at = -np.inf
                 self.confirmations = 0
-            self.allow_bridge = (self.target is not None and now - self.seen <= .15
+            self.allow_bridge = (self.target is not None and now - self.seen <= self.flow_window_s
                                  and now - self.crowded_at > .30 and self.state in ('locked', 'gap'))
             self.state = 'gap' if self.allow_bridge else 'missing'
             return None
@@ -202,7 +210,7 @@ class PalmIdentity:
                 return None
             if (not np.isfinite(score) or dt > .55
                     or (solo and (self.state == 'ambiguous' or self.pending is not None))):
-                if not self._confirm_return(palm, now):
+                if not self._confirm_return(palm, now, solo=solo):
                     self.reason = 'confirm_next_frame' if self.pending is not None else 'owner_mismatch'
                     self.state = 'waiting_target'
                     return None

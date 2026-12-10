@@ -151,7 +151,7 @@ class HandPipelineTests(unittest.TestCase):
         self.gate.reference, self.gate.reference_time = .4, 1.05
         self.bridge.update.return_value = (256., 256., 'lk')
         obs = TargetObservation()
-        for t, accepted in ((1.09,True), (1.13,True), (1.18,False)):
+        for t, accepted in ((1.09,True), (1.13,True), (1.23,True), (1.26,False)):
             if not accepted:
                 self.bridge.update.return_value = (None,None,None)
             f = self.pipeline.process(self.image, None, .001, now=t)

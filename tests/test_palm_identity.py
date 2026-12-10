@@ -120,7 +120,37 @@ class PalmIdentityTests(unittest.TestCase):
         self.assertFalse(agrees([hand(0,.39), hand(1,.41)], .09, (.56,.4)))
         self.assertFalse(agrees([hand(0,.37), hand(1,.43)], .10))
         self.assertFalse(agrees([hand(0,.39,z=.37), hand(1,.41,z=.43)], .11))
-        self.assertFalse(agrees([hand(0,.39), hand(1,.41)], .20))
+        self.assertTrue(agrees([hand(0,.39), hand(1,.41)], .23))
+        self.assertFalse(agrees([hand(0,.39), hand(1,.41)], .25))
+
+    def test_single_return_with_flipped_side_requires_depth_and_three_consistent_frames(self):
+        lock = self.acquired()
+        def solo(t, z=.43):
+            return lock.select([hand(0, .61, 'Left', z)], 1, t)
+        self.assertIsNone(solo(.15))
+        self.assertIsNone(solo(.36, z=.70))
+        self.assertIsNone(solo(.40))
+        self.assertIsNone(solo(.44))
+        self.assertIsNone(solo(.48, z=0.))
+        self.assertIsNone(solo(.52))
+        self.assertIsNone(solo(.56))
+        self.assertEqual(solo(.60), 0)
+        self.assertTrue(lock.reacquired)
+
+    def test_nearby_known_rival_cannot_use_the_solo_handedness_fallback(self):
+        lock = self.acquired()
+        lock.select([hand(0, .4), hand(1, .65, 'Left')], 2, .08)
+        for i in range(30):
+            self.assertIsNone(lock.select([hand(0,.65,'Left')], 1, .12+i*.04))
+            self.assertEqual(lock.reason, 'other_hand')
+
+    def test_solo_flow_expires_even_with_an_unbroken_series_of_missing_frames(self):
+        lock = self.acquired()
+        for t in (.08,.13,.19,.23):
+            lock.select([], 0, t)
+            self.assertTrue(lock.allow_bridge)
+        lock.select([], 0, .25)
+        self.assertFalse(lock.allow_bridge)
 
     def test_ambiguity_suppresses_bridge_and_pinch(self):
         detector = SimpleNamespace(identity=self.acquired(), detected_count=2, world_landmarks='old')
