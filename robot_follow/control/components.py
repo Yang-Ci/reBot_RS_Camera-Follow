@@ -1,7 +1,7 @@
 """Build per-run visual-servo estimators and state from a validated profile."""
 from dataclasses import dataclass
 
-from robot_follow.control.target_filter import KalmanTarget3D
+from robot_follow.control.target_filter import BearingDepthEKF, KalmanTarget3D
 from robot_follow.control.timing import (AdaptiveLeadGate, AxisProcessNoiseGate, FastStartGate,
                           SlowFollowGate, StaticVelocityHold)
 from robot_follow.control.state import ServoState
@@ -18,10 +18,11 @@ class ServoComponents:
     slow_follow: SlowFollowGate
 
     @classmethod
-    def from_configuration(cls, config):
+    def from_configuration(cls, config, *, bearing_depth=False):
+        filter_type = BearingDepthEKF if bearing_depth else KalmanTarget3D
         return cls(
             state=ServoState(ff_taper_now=config.ff_taper_dist),
-            target_filter=KalmanTarget3D(q=config.kf_q, r=config.kf_r,
+            target_filter=filter_type(q=config.kf_q, r=config.kf_r,
                                          r_xy=config.kf_r_xy, r_z=config.kf_r_z),
             axis_noise=AxisProcessNoiseGate(
                 config.kf_axis_adapt_ref_xy, config.kf_axis_adapt_ref_z,

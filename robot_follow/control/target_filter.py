@@ -101,3 +101,37 @@ class KalmanTarget3D:
 
     def velocity(self):
         return self.x[3:].copy()
+
+
+class BearingDepthEKF(KalmanTarget3D):
+    """Use normalized image coordinates and axial depth to correct the 3D CV state."""
+
+    def update(self, meas, dt):
+        point = np.asarray(meas, dtype=float)
+        if point.shape != (3,) or not np.isfinite(point).all() or point[2] <= 0.:
+            return
+        if not self.initialized:
+            super().update(point, 0.)
+            return
+        self.predict(dt)
+        x, y, z = self.x[:3]
+        if z <= .05:
+            # The projection is singular at the optical center. Reacquire in 3D.
+            self.reset()
+            super().update(point, 0.)
+            return
+        ray = np.array([x, y]) / z
+        h = np.zeros((3, 6))
+        h[:2, :2] = np.eye(2) / z
+        h[:2, 2] = -ray / z
+        h[2, 2] = 1.
+        innovation = np.r_[point[:2] / point[2] - ray, point[2] - z]
+        # Keep the previous lateral noise at and below 30 cm.
+        # Bound the change in equivalent metric noise at near/far ranges.
+        noise_depth = z / np.clip(z / .30, 1., 1.30)
+        noise = np.diag(self.r_vector / np.array([noise_depth**2, noise_depth**2, 1.]))
+        ph = self.P @ h.T
+        gain = np.linalg.solve(h @ ph + noise, ph.T).T
+        self.x += gain @ innovation
+        residual = np.eye(6) - gain @ h
+        self.P = residual @ self.P @ residual.T + gain @ noise @ gain.T

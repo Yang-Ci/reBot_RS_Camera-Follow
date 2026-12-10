@@ -25,6 +25,8 @@ def parse_args(argv=None):
                    help="最大末端线速度 m/s；不传则用 follow.yaml 的 follow.max_vel")
     p.add_argument("--camera", choices=["gemini2", "gemini305", "gemini336", "d435i"], default="gemini2",
                    help="相机型号：gemini2（默认）、gemini305、gemini336 或 d435i")
+    p.add_argument("--linear-palm-filter", action="store_true",
+                   help="Gemini 305 使用原线性掌心滤波器，方便与默认 EKF 对照")
     p.add_argument("--gemini2-urdf-pose", action="store_true",
                    help="兼容旧命令：Gemini 336 使用 URDF 名义相机位姿")
     p.add_argument("--home-j34-tolerance", type=float, default=2.0, metavar="DEG",

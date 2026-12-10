@@ -438,11 +438,13 @@ def _run(resources):
         print('[跟随] HOME 已就绪，等待按 R 或张开手掌 2 秒', flush=True)
     control_status = {"joint_speed": 0.0, "error": "", "active": False}
 
+    bearing_depth = args.camera == 'gemini305' and not args.linear_palm_filter
     if follow_enabled:
         print(f"跟随参数: 距离 {desired_depth}m  "
               f"gain(x/y/z)={lambda_gain_xyz.tolist()}  "
               f"max_vel={max_vel_cart}  前馈={runtime_config.vel_feedforward}")
         if runtime_config.kf_enable:
+            print(f"掌心滤波器: {'视线与深度 EKF' if bearing_depth else '线性 KF'}", flush=True)
             print(f"卡尔曼: Q={runtime_config.kf_q} R={runtime_config.kf_r} Rxy={runtime_config.kf_r_xy} Rz={runtime_config.kf_r_z} "
                   f"lead={'动态' if runtime_config.kf_dynamic_lead else '固定'} "
                   f"base={runtime_config.kf_lead_ms}ms max={runtime_config.kf_lead_max_ms}ms  "
@@ -517,7 +519,7 @@ def _run(resources):
     # ── 伺服控制线程（100Hz；--no-arm 时不启动）───────────
     stop_ctrl = threading.Event()
     resources.stop_event = stop_ctrl
-    servo_components = ServoComponents.from_configuration(runtime_config)
+    servo_components = ServoComponents.from_configuration(runtime_config, bearing_depth=bearing_depth)
     depth_oe = OneEuroFilter(runtime_config.depth_oe_min_cutoff, runtime_config.depth_oe_beta)
     stationary_joint_hold_active = [False]
     depth_gate = DepthGate(

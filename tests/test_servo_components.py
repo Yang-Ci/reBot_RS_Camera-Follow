@@ -41,6 +41,23 @@ class ServoComponentsTests(unittest.TestCase):
         self.assertFalse(state.confirm_slow_palm(True, 6, 4., True))
         self.assertTrue(state.confirm_slow_palm(False, 6, 4.01, False))
 
+    def test_bearing_depth_ekf_tracks_a_ray_and_recovers_after_loss(self):
+        cfg = FollowConfiguration()
+        parts = ServoComponents.from_configuration(cfg, bearing_depth=True)
+        kf = parts.target_filter
+        for i in range(80):
+            z = .4 + i * .0005
+            kf.update([.2*z, -.1*z, z], .02)
+            self.assertGreater(np.min(np.linalg.eigvalsh(kf.P)), 0.)
+        np.testing.assert_allclose(kf.position()[:2] / kf.position()[2], [.2, -.1], atol=1e-5)
+        np.testing.assert_allclose(kf.velocity(), [.005, -.0025, .025], atol=.001)
+        previous = kf.x.copy()
+        kf.update([1., 1., 0.], .02)
+        np.testing.assert_array_equal(previous, kf.x)
+        kf.x[2] = -.001
+        kf.update([.1, 0., .5], .02)
+        np.testing.assert_array_equal(kf.x, [.1, 0., .5, 0., 0., 0.])
+
     def test_components_capture_config_and_keep_independent_state(self):
         config = FollowConfiguration()
         config.apply_follow_cfg(config.load_follow_cfg(ROOT / 'config/follow.yaml'))
