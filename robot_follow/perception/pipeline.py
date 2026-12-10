@@ -24,6 +24,14 @@ class HandFrame:
     detected_hands: int | None = None
     identity_state: str = ''
 
+    @property
+    def target_wait(self):
+        if not self.detected_hands or self.pixel is not None:
+            return ''
+        if self.identity_state == 'no_valid_palm':
+            return '已检测到手，掌心坐标无效'
+        return '已检测到多只手，等待确认目标' if self.detected_hands > 1 else '已检测到手，等待确认目标'
+
 
 class HandPipeline:
     """Combine one hand detector with short-gap tracking and a depth gate."""

@@ -147,7 +147,7 @@ def run_vision(context: VisionContext):
 
             hand_frame = context.hand_pipeline.process(color_image, depth_raw, depth_scale)
             track, landmarks = hand_frame.track, hand_frame.landmarks
-            summary = depth_diagnostics.record(track, time.monotonic())
+            summary = depth_diagnostics.record(track, time.monotonic(), target_wait=hand_frame.target_wait)
             if summary:
                 print(summary, flush=True)
             ms_grab = 0.9 * ms_grab + 0.1 * (_t1 - _t0) * 1000
@@ -161,7 +161,7 @@ def run_vision(context: VisionContext):
                                     hardware_time=frame_hw_time)
                 if record_status:
                     source = 'lk' if context.observation.bridged else 'rgb' if hand_frame.pixel is not None else 'none'
-                    context.observation.record_frame(track, source)
+                    context.observation.record_frame(track, source, target_wait=hand_frame.target_wait)
                     if context.resources.frame_recorder is not None:
                         u, v = hand_frame.pixel or ('', '')
                         status = context.control_status

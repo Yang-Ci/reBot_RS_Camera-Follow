@@ -559,6 +559,7 @@
   const motionLabels = {full:'完整跟随', planar:'平面跟随', prediction:'短时预测', waiting:'等待重识别', hold:'保持位置', following:'正在跟随'};
   function palmStatus(state) {
     if (!state.hand_mode) return state.visible ? '已检测' : '未检测';
+    if (state.hand_mode === 'selecting') return state.depth_status;
     const source = {rgb:'RGB 已识别', lk:'光流估计', none:'未识别'}[state.hand_source];
     const sample = state.depth_source === 'palm_interior' ? '掌内多点' : '';
     return [source, sample, state.depth_status].filter(Boolean).join(' · ');

@@ -23,14 +23,14 @@ class TargetObservation:
     frame_id: int = 0
     frame_fields: dict = field(default_factory=dict)
 
-    def record_frame(self, track, source):
+    def record_frame(self, track, source, *, target_wait=''):
         """Publish diagnostic fields independently from target validity and sequence."""
         self.frame_id += 1
         self.frame_fields = {
             'frame_id': self.frame_id,
-            'hand_mode': {'rgb': 'detected', 'lk': 'bridged', 'none': 'missing'}[source],
+            'hand_mode': 'selecting' if target_wait else {'rgb': 'detected', 'lk': 'bridged', 'none': 'missing'}[source],
             'hand_source': source,
-            'depth_status': track.get('depth_status', '') if track else '未检测到手',
+            'depth_status': target_wait or (track.get('depth_status', '') if track else '未检测到手'),
             'depth_source': track.get('depth_source', '') if track else '',
         }
 

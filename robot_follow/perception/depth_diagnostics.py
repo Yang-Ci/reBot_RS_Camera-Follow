@@ -9,9 +9,11 @@ class DepthDiagnostics:
         self.counts = Counter()
         self.bridged_frames = 0
 
-    def record(self, track, now, *, no_frame=False):
+    def record(self, track, now, *, no_frame=False, target_wait=''):
         if no_frame:
             reason = '相机无帧'
+        elif target_wait:
+            reason = target_wait
         elif track is None:
             reason = '未检测到手'
         else:

@@ -19,15 +19,19 @@ class PalmIdentityTests(unittest.TestCase):
             self.assertEqual(lock.select([hand(0, .4)], 1, .02*i), 0)
         return lock
 
-    def test_reordered_detections_keep_owner_and_reject_a_lone_distractor(self):
+    def test_reordered_detections_keep_owner_then_accept_a_persistent_solo_palm(self):
         lock = self.acquired()
         for i in range(10):
             owner = i % 2
             frame = [hand(owner, .405 + .004*i), hand(1-owner, .74)]
             self.assertEqual(lock.select(sorted(frame, key=lambda p: p.index), 2, .06+.02*i), owner)
-        for i in range(50):
+        for i in range(8):
             self.assertIsNone(lock.select([hand(0, .74)], 1, .26+.02*i))
             self.assertFalse(lock.allow_bridge)
+        self.assertEqual(lock.select([hand(0, .74)], 1, .42), 0)
+        self.assertTrue(lock.reacquired)
+        self.assertEqual(lock.select([hand(0, .74)], 1, .44), 0)
+        self.assertFalse(lock.reacquired)
         for i in range(32):
             self.assertIsNone(lock.select([], 0, 1.3+.02*i))
         for i in range(3):
@@ -52,14 +56,29 @@ class PalmIdentityTests(unittest.TestCase):
         self.assertTrue(lock.allow_bridge)
         self.assertEqual(lock.select([hand(0,.43)], 1, .12), 0)
 
-    def test_moving_known_competitor_is_excluded_across_timeout(self):
+    def test_a_gap_or_a_second_hand_interrupts_solo_confirmation(self):
         lock = self.acquired()
-        lock.select([hand(0,.40),hand(1,.62,'Left')], 2, .08)
-        for i in range(40):
-            x = min(.94, .62+i*.02)
-            self.assertIsNone(lock.select([hand(0,x,'Left')], 1, .12+i*.04))
-        for i in range(3):
-            self.assertEqual(lock.select([hand(0,.45)], 1, 1.8+i*.04), 0)
+        pair = [hand(0,.40), hand(1,.62,'Left')]
+        lock.select(pair, 2, .08)
+        for t in (.12, .17, .23):
+            self.assertIsNone(lock.select([pair[1]], 1, t))
+        self.assertEqual(lock.select(pair, 2, .25), 0)
+        for t in (.29, .35, .58, .62):
+            self.assertIsNone(lock.select([pair[1]], 1, t))
+        self.assertIsNone(lock.select([], 1, .66))
+        self.assertEqual(lock.state, 'no_valid_palm')
+        for t in (.70, .77):
+            self.assertIsNone(lock.select([pair[1]], 1, t))
+        self.assertEqual(lock.select([pair[1]], 1, .86), 1)
+
+    def test_two_separated_known_palms_can_relock_without_an_empty_scene(self):
+        lock = self.acquired()
+        pair = [hand(0,.4), hand(1,.7,'Left')]
+        self.assertEqual(lock.select(pair, 2, .08), 0)
+        for t in (.4, .8):
+            self.assertIsNone(lock.select([hand(0,.4), hand(1,.41)], 2, t))
+        self.assertEqual(lock.select([pair[1], pair[0]], 2, .85), 0)
+        self.assertTrue(lock.reacquired)
 
     def test_stale_or_displaced_solo_palm_relocks_on_the_first_observation(self):
         lock = self.acquired()
@@ -89,4 +108,10 @@ class PalmIdentityTests(unittest.TestCase):
         self.assertIsNone(frame.pixel)
         self.assertIsNone(frame.landmarks)
         self.assertIsNone(frame.world_landmarks)
+        self.assertEqual(frame.target_wait, '已检测到多只手，等待确认目标')
+        from robot_follow.runtime.observation import TargetObservation
+        observation = TargetObservation()
+        observation.record_frame(None, 'none', target_wait=frame.target_wait)
+        self.assertEqual(observation.frame_fields['hand_mode'], 'selecting')
+        self.assertEqual(observation.frame_fields['depth_status'], frame.target_wait)
         self.assertEqual((frame.detected_hands, frame.identity_state), (2,'ambiguous'))

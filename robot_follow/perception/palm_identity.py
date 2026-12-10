@@ -45,6 +45,8 @@ class PalmIdentity:
         self.velocity = np.zeros(2)
         self.seen = 0.
         self.empty_since = None
+        self.solo_since = None
+        self.last_frame_time = -np.inf
         self.crowded_at = -np.inf
         self.other = None
         self.state = 'waiting'
@@ -77,6 +79,12 @@ class PalmIdentity:
     def select(self, palms, detected, now):
         self.reacquired = False
         self.allow_bridge = False
+        solo = detected == 1 and len(palms) == 1
+        if not solo:
+            self.solo_since = None
+        elif self.solo_since is None or not 0 < now - self.last_frame_time <= .15:
+            self.solo_since = now
+        self.last_frame_time = now
         if detected > 1:
             self.crowded_at = now
         if not detected:
@@ -89,21 +97,28 @@ class PalmIdentity:
             self.state = 'gap' if self.allow_bridge else 'missing'
             return None
         self.empty_since = None
+        if not palms:
+            self.state = 'no_valid_palm'
+            return None
         dt = now - self.seen
-        if detected == 1 and len(palms) == 1:
+        if solo:
             palm = palms[0]
             if self.target is not None:
-                if self._track_other(palm):
+                competing = self._track_other(palm)
+                if competing and now - self.solo_since < .15:
                     self.state = 'waiting_target'
                     return None
                 # A single measured palm can move quickly or flip handedness.
                 # Reset motion history only when its image trajectory is discontinuous.
-                self.reacquired = dt > .55 or np.linalg.norm(palm.xy - self.target.xy) > .18
+                self.reacquired = competing or dt > .55 or np.linalg.norm(palm.xy - self.target.xy) > .18
+                if competing:
+                    self.other = None
         else:
-            if self.target is None or dt > .55:
+            if self.target is None:
                 self.state = 'waiting_single'
                 return None
-            scores = sorted(((self._score(p, self.target, dt, self.velocity), p) for p in palms),
+            velocity = self.velocity if dt <= .55 else 0.
+            scores = sorted(((self._score(p, self.target, dt, velocity), p) for p in palms),
                             key=lambda item: item[0])
             if not scores or not np.isfinite(scores[0][0]):
                 self.state = 'waiting_target'
@@ -119,6 +134,13 @@ class PalmIdentity:
                     < np.linalg.norm(palm.xy - self.target.xy)):
                 self.state = 'ambiguous'
                 return None
+            if dt > .55:
+                # Both old tracks must match separate current palms after a gap.
+                if self.other is None or not any(p.index != palm.index and
+                        np.isfinite(self._score(p, self.other, dt)) for p in palms):
+                    self.state = 'waiting_target'
+                    return None
+                self.reacquired = True
 
         if self.target is not None and not self.reacquired and .001 <= dt <= .15:
             self.velocity = .5 * self.velocity + .5 * np.clip((palm.xy-self.target.xy)/dt, -1.5, 1.5)
