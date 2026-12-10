@@ -264,6 +264,36 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
             self.observation.observed_at = time.monotonic()
             self.observation.sequence += 1
 
+    def test_305_weak_observations_command_only_lateral_motion(self):
+        from dataclasses import replace
+        self.stop.set()
+        self.thread.join(1)
+        self.assertFalse(self.thread.is_alive())
+        self.stop.clear()
+        self.context.stabilize_palm = True
+        rows = []
+        self.context.diag_recorder = types.SimpleNamespace(log=rows.append)
+        settings = replace(ServoSettings.from_configuration(FollowConfiguration()), kf_enable=False)
+        self.thread = threading.Thread(target=run_servo_loop, args=(self.context, settings))
+        self.thread.start()
+        self.refresh()
+        self.commands.put(True)
+        self.wait_for(lambda: self.status['active'])
+        with self.lock:
+            self.observation.position_cam = [.075, .01, .70]
+            self.observation.bridged = True
+        for _ in range(8):
+            self.refresh(frozen=True)
+            time.sleep(.025)
+        weak = [r for r in rows if r['lateral_only'] and r['qd_cmd_rad_s_1'] != '']
+        self.assertTrue(weak)
+        # Identity camera pose and Jacobian make J1/J2 lateral and J3 axial.
+        speeds = [math.hypot(r['qd_cmd_rad_s_1'], r['qd_cmd_rad_s_2']) for r in weak]
+        self.assertGreater(max(speeds), .001)
+        self.assertLessEqual(max(speeds), .040001)
+        self.assertTrue(all(abs(r['qd_cmd_rad_s_3']) < 1e-8 for r in weak))
+        self.assertTrue(all(r['qd_motor_rad_s_1'] == '' for r in weak))
+
     def test_hand_loss_keeps_follow_enabled_and_accepts_new_position(self):
         self.refresh(); self.commands.put(True)
         self.wait_for(lambda: self.status['active'])

@@ -158,7 +158,7 @@ def run_vision(context: VisionContext):
                 context.observation.publish(track, observed_at=frame_obs_time,
                                     arrived_at=frame_arrival_time,
                                     published_at=target_publish_time,
-                                    hardware_time=frame_hw_time)
+                                    hardware_time=frame_hw_time, identity_state=hand_frame.identity_state)
                 if record_status:
                     source = 'lk' if context.observation.bridged else 'rgb' if hand_frame.pixel is not None else 'none'
                     context.observation.record_frame(track, source)

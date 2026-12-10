@@ -101,6 +101,26 @@ class HandPipelineTests(unittest.TestCase):
         self.assertIsNone(frame.landmarks)
         self.assertTrue(frame.track['bridged'])
 
+    def test_305_flow_uses_only_existing_depth_reference_until_it_expires(self):
+        from robot_follow.perception.palm_identity import PalmIdentity
+        self.detector.identity = PalmIdentity()
+        self.detector.detect.return_value = (100., 120., None)
+        self.bridge.update.return_value = (100., 120., 'det')
+        for i in range(5):
+            self.pipeline.process(self.image, None, .001, now=1 + i*.02)
+        stamp = self.gate.reference_time
+        self.detector.detect.return_value = (None, None, None)
+        self.detector.identity.allow_bridge = True
+        self.bridge.update.return_value = (101., 120., 'lk')
+        self.pipeline.median_depth = mock.Mock(side_effect=AssertionError('LK sampled depth'))
+        frame = self.pipeline.process(self.image, None, .001, now=stamp + .04)
+        self.assertEqual(frame.track['depth_source'], 'held')
+        self.assertTrue(frame.track['z3d_frozen'])
+        self.assertEqual(self.gate.reference_time, stamp)
+        frame = self.pipeline.process(self.image, None, .001, now=stamp + .31)
+        self.assertEqual(frame.track['z3d'], 0.)
+        self.pipeline.median_depth.assert_not_called()
+
     def test_depth_comes_from_this_frames_hand_even_if_filtered_pixel_lags(self):
         from robot_follow.perception.depth_sampling import get_median_depth
         self.pipeline.median_depth = get_median_depth

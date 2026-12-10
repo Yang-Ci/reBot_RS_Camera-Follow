@@ -148,7 +148,9 @@ class HandPipeline:
         depth_m = 0.0
         center_depth = 0.0
         palm_supported = False
-        if track is not None and track['lost'] == 0:
+        # LK tracks image texture. A depth sample here could belong to the background.
+        held_depth = identity is not None and source == 'lk'
+        if track is not None and track['lost'] == 0 and not held_depth:
             # Sample the current image at the current palm. The smoothed pixel
             # used for projection can still be on the background during a sweep.
             ui, vi = int(round(u)), int(round(v))
@@ -169,6 +171,8 @@ class HandPipeline:
         if track is not None:
             track['depth_center_m'] = center_depth
             track['depth_source'] = 'palm_interior' if palm_supported else 'center' if center_depth > 0 else ''
+            if held_depth and track.get('z3d_frozen'):
+                track['depth_source'] = 'held'
         world = getattr(self.detector, 'world_landmarks', None) if landmarks is not None else None
         return HandFrame(track, landmarks, detection_finished, (u, v) if u is not None else None, world,
                          self.detector.detected_count if identity else None, identity.state if identity else '')

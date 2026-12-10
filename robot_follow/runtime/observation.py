@@ -34,8 +34,13 @@ class TargetObservation:
             'depth_source': track.get('depth_source', '') if track else '',
         }
 
-    def publish(self, track, *, observed_at, arrived_at, published_at, hardware_time):
+    def publish(self, track, *, observed_at, arrived_at, published_at, hardware_time, identity_state=''):
         """Publish a valid target or mark it missing; the caller holds the lock."""
+        if identity_state in ('ambiguous', 'waiting_target', 'waiting_single', 'acquiring'):
+            # Explicit identity uncertainty invalidates the coasting target, too.
+            self.position_cam = None
+            self.visible = self.bridged = False
+            return
         self.bridged = track is not None and bool(track.get('bridged', False))
         if track is not None and track['lost'] == 0 and track['z3d'] > 0:
             self.position_cam = [track['x3d'], track['y3d'], track['z3d']]
