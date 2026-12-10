@@ -73,6 +73,23 @@ class DepthGateTests(unittest.TestCase):
                     self.gate.update(observation, .38, project, now + (i + 1) / fps)
                     self.assertAlmostEqual(observation['z3d'], 0. if i < 4 else .38)
 
+    def test_direct_mode_uses_measured_palm_now_and_bounds_each_jump(self):
+        self.gate.direct_palm_depth = True
+        sample = track()
+        sample['bridged'] = True
+        self.gate.update(sample, .4, project, 1)
+        self.assertEqual(sample['z3d'], 0.)
+        sample['bridged'] = False
+        self.gate.update(sample, 1.25, project, 1.02)
+        self.assertEqual(sample['z3d'], 0.)
+        self.gate.update(sample, .4, project, 1.04)
+        self.assertEqual(sample['z3d'], .4)
+        self.gate.update(sample, .65, project, 1.06)
+        self.assertTrue(sample['z3d_frozen'])
+        self.gate.update(sample, .65, project, 1.08, palm_supported=True)
+        self.assertFalse(sample['z3d_frozen'])
+        self.assertAlmostEqual(sample['z3d'], .45)
+
     def test_normal_depth_updates_still_limit_step(self):
         self.acquire()
         observation = track()

@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from robot_follow.perception.depth import PALM_SUPPORTED_MARGIN_M, REACQUISITION_FRAMES
+from robot_follow.perception.depth import PALM_SUPPORTED_MARGIN_M
 
 
 class DepthTargetRecovery:
@@ -13,8 +13,6 @@ class DepthTargetRecovery:
     recenter_radius_m = .08
     confirmation_frames = 3
     blend_seconds = .20
-
-    stable_radius_m = .02
 
     def __init__(self, neutral, *, allow_new_position=False):
         self.neutral = neutral
@@ -28,7 +26,6 @@ class DepthTargetRecovery:
         self.holding = False
         self.was_frozen = False
         self.candidate = None
-        self.candidate_relocated = False
         self.sequence = None
         self.count = 0
         self.release_time = None
@@ -62,24 +59,25 @@ class DepthTargetRecovery:
             # A centered palm at the requested distance can also re-arm tracking
             # without asking the arm to catch up across the workspace.
             centered = valid and np.linalg.norm(target - self.neutral) <= self.recenter_radius_m
-            relocated = not (near_reference or centered)
-            can_relocate = (self.allow_new_position and valid and np.isfinite(target).all() and
-                            0 < target[2] <= self.neutral[2] + PALM_SUPPORTED_MARGIN_M)
-            if frozen or bridged or not valid or (relocated and not can_relocate):
+            if self.allow_new_position:
+                # The 305 perception pipeline has already checked this measured depth.
+                # Requiring a cluster of stationary positions stalls a moving palm.
+                measured = (valid and not frozen and not bridged and np.isfinite(target).all()
+                            and 0 < target[2] <= self.neutral[2] + PALM_SUPPORTED_MARGIN_M)
+                if measured:
+                    self.holding = False
+                    self.release_time = now
+            elif frozen or bridged or not (near_reference or centered):
                 self.count = 0
                 self.candidate = None
                 self.sequence = sequence
             elif sequence != self.sequence:
                 self.sequence = sequence
-                radius = self.stable_radius_m if relocated else self.jump_m
-                if (self.candidate is None or relocated != self.candidate_relocated
-                        or np.linalg.norm(target - self.candidate) > radius):
+                if self.candidate is None or np.linalg.norm(target - self.candidate) > self.jump_m:
                     self.candidate = target.copy()
-                    self.candidate_relocated = relocated
                     self.count = 0
                 self.count += 1
-                required = REACQUISITION_FRAMES if relocated else self.confirmation_frames
-                if self.count >= required:
+                if self.count >= self.confirmation_frames:
                     self.holding = False
                     self.release_time = now
                     if not near_reference:

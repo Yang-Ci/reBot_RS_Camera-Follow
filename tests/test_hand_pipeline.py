@@ -45,6 +45,7 @@ class HandPipelineTests(unittest.TestCase):
 
     def test_confirmed_return_establishes_depth_from_the_new_palm(self):
         from robot_follow.perception.palm_identity import Palm, PalmIdentity
+        self.gate.direct_palm_depth = True
         identity = self.detector.identity = PalmIdentity()
         self.detector.detected_count = 1
         def detect(image, *, depth, scale, now):
@@ -61,11 +62,9 @@ class HandPipelineTests(unittest.TestCase):
         tracker = self.pipeline.tracker
         for i in range(7):
             frame = self.pipeline.process(self.image, None, .001, 2+i*.03)
-            if i < 2:
-                self.assertIsNone(frame.pixel)
-            else:
-                self.assertIsNot(tracker,self.pipeline.tracker)
-                self.assertEqual(frame.track['z3d'], .4 if i == 6 else 0.)
+            self.assertIsNotNone(frame.pixel)
+            self.assertIsNot(tracker, self.pipeline.tracker)
+            self.assertEqual(frame.track['z3d'], .4)
 
     def test_supported_depth_can_recover_beyond_single_pixel_range(self):
         self.pipeline.sample_palm_interior = True

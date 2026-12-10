@@ -527,7 +527,7 @@ def _run(resources):
     depth_gate = DepthGate(
         desired_depth=desired_depth, max_jump=runtime_config.z3d_max_jump,
         max_step=runtime_config.z3d_max_rate, freeze_seconds=runtime_config.z_freeze_max,
-        depth_filter=depth_oe)
+        depth_filter=depth_oe, direct_palm_depth=(args.camera == "gemini305"))
     hand_pipeline = HandPipeline(
         detector=detector, bridge=lk_bridge, tracker_factory=PalmTracker,
         depth_gate=depth_gate, median_depth=get_median_depth,

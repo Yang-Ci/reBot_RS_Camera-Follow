@@ -95,32 +95,24 @@ class TableGuardTests(unittest.TestCase):
 
 
 class DepthRecoveryTests(unittest.TestCase):
-    def test_new_position_requires_stable_measured_frames_and_blends_from_neutral(self):
+    def test_305_resumes_on_first_measured_frame_while_palm_keeps_moving(self):
         neutral = np.array([0., 0., .35])
         gate = DepthTargetRecovery(neutral, allow_new_position=True)
-        gate.apply(neutral + [.02, 0., 0.], 1., trusted=True)
+        start = neutral + [.02, 0., 0.]
+        gate.apply(start, 1., trusted=True)
         palm = np.array([-.18, .07, .43])
         gate.update(palm, True, True, 1, .03)
-        for seq in range(2, 8):
-            gate.update(palm + [0., 0., .50], True, False, seq, seq / 30)
+        gate.update(palm, True, False, 2, .06, bridged=True)
+        gate.update(palm + [0., 0., .50], True, False, 3, .09)
         self.assertTrue(gate.holding)
-        for seq in range(8, 12):
-            gate.update(palm, True, False, seq, seq / 30)
-        gate.update(palm, True, False, 12, .4, bridged=True)
-        for seq in range(13, 17):
-            gate.update(palm, True, False, seq, seq / 30)
-        palm = palm + [.03, 0., 0.]
-        for seq in range(17, 21):
-            for _ in range(3):
-                gate.update(palm, True, False, seq, seq / 30)
-                self.assertTrue(gate.holding)
-        w = gate.update(palm, True, False, 21, .70)
+        weight = gate.update(palm, True, False, 4, .12)
         self.assertFalse(gate.holding)
-        np.testing.assert_allclose(gate.apply(palm, w, True), neutral)
-        w = gate.update(palm, True, False, 24, .80)
-        np.testing.assert_allclose(gate.apply(palm, w, True), (neutral + palm) / 2)
-        w = gate.update(palm, True, False, 28, .93)
-        np.testing.assert_allclose(gate.apply(palm, w, True), palm)
+        np.testing.assert_allclose(gate.apply(palm, weight, True), start)
+        palm += [.03, 0., 0.]
+        weight = gate.update(palm, True, False, 5, .22)
+        np.testing.assert_allclose(gate.apply(palm, weight, True), (start + palm) / 2)
+        weight = gate.update(palm, True, False, 6, .33)
+        np.testing.assert_allclose(gate.apply(palm, weight, True), palm)
 
     def test_frozen_jump_followed_by_consistent_fresh_frames_and_blend(self):
         neutral = np.array([0., 0., .35])

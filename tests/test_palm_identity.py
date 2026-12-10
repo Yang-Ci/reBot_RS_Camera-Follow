@@ -16,7 +16,7 @@ class PalmIdentityTests(unittest.TestCase):
     def acquired(self):
         lock = PalmIdentity()
         for i in range(3):
-            self.assertEqual(lock.select([hand(0, .4)], 1, .02*i), 0 if i == 2 else None)
+            self.assertEqual(lock.select([hand(0, .4)], 1, .02*i), 0)
         return lock
 
     def test_reordered_detections_keep_owner_and_reject_a_lone_distractor(self):
@@ -31,7 +31,7 @@ class PalmIdentityTests(unittest.TestCase):
         for i in range(32):
             self.assertIsNone(lock.select([], 0, 1.3+.02*i))
         for i in range(3):
-            self.assertEqual(lock.select([hand(0, .74)], 1, 2.+.02*i), 0 if i==2 else None)
+            self.assertEqual(lock.select([hand(0, .74)], 1, 2.+.02*i), 0)
 
     def test_ambiguous_crossing_depth_and_handedness(self):
         lock = self.acquired()
@@ -59,40 +59,18 @@ class PalmIdentityTests(unittest.TestCase):
             x = min(.94, .62+i*.02)
             self.assertIsNone(lock.select([hand(0,x,'Left')], 1, .12+i*.04))
         for i in range(3):
-            self.assertEqual(lock.select([hand(0,.45)], 1, 1.8+i*.04), 0 if i==2 else None)
+            self.assertEqual(lock.select([hand(0,.45)], 1, 1.8+i*.04), 0)
 
-    def test_stale_target_can_relock_on_three_fresh_uncontested_frames(self):
+    def test_stale_or_displaced_solo_palm_relocks_on_the_first_observation(self):
         lock = self.acquired()
         for t in (.32, .48):
             self.assertIsNone(lock.select([], 0, t))
-        # The operator returns at a different image position without .55 s of empty scene.
-        for i, x in enumerate((.66,.68,.70)):
-            self.assertEqual(lock.select([hand(0,x)], 1, .62+i*.04), 0 if i==2 else None)
-            self.assertEqual(lock.reacquired, i==2)
+        self.assertEqual(lock.select([hand(0,.68)], 1, .62), 0)
+        self.assertTrue(lock.reacquired)
         self.assertFalse(np.any(lock.velocity))
-        self.assertEqual(lock.select([hand(0,.71)], 1, .74), 0)
+        self.assertEqual(lock.select([hand(0,.71,side='Left',z=.69)], 1, .66), 0)
         self.assertFalse(lock.reacquired)
-
-    def test_missing_multiple_changed_or_repeated_observations_restart_votes(self):
-        for kind in ('missing', 'multiple', 'changed', 'repeated'):
-            lock = self.acquired()
-            for t in (.8,.84):
-                self.assertIsNone(lock.select([hand(0,.65)], 1, t))
-            if kind == 'multiple':
-                self.assertIsNone(lock.select([hand(0,.65), hand(1,.62)], 2, .88))
-                t = 1.24
-            elif kind == 'missing':
-                self.assertIsNone(lock.select([], 0, .88))
-                t = .92
-            elif kind == 'changed':
-                self.assertIsNone(lock.select([hand(0,.92)], 1, .88))
-                t = .92
-            else:
-                for _ in range(5):
-                    self.assertIsNone(lock.select([hand(0,.65)], 1, .84))
-                t = 1.04
-            for i in range(3):
-                self.assertEqual(lock.select([hand(0,.65)], 1, t+i*.04), 0 if i==2 else None)
+        self.assertEqual(lock.select([], 1, .70), None)
 
     def test_ambiguity_suppresses_bridge_and_pinch(self):
         detector = SimpleNamespace(identity=self.acquired(), detected_count=2, world_landmarks='old')

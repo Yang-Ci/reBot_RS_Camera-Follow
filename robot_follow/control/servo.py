@@ -861,7 +861,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     _status = "贴墙滑动中" if wall_touch else ""
                     if depth_recovery.holding:
                         if context.allow_new_palm_position:
-                            _status = "深度跳变，保持中，请将手掌在目标位置停稳"
+                            _status = "深度暂不可用，等待下一帧实测掌心"
                         else:
                             _status = (f"深度跳变，保持中，请将手移回原处或在画面中央约{context.desired_depth * 100:g}厘米处停稳"
                                        if depth_recovery.reference is not None else "等待连续有效深度帧")

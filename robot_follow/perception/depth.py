@@ -19,8 +19,9 @@ class DepthGate:
 
     def __init__(self, *, desired_depth: float, max_jump: float, max_step: float,
                  freeze_seconds: float, depth_filter: Callable[[float], float],
-                 reuse_last_depth: bool = False):
+                 reuse_last_depth: bool = False, direct_palm_depth: bool = False):
         self.desired_depth = desired_depth
+        self.direct_palm_depth = direct_palm_depth
         self.max_jump = max_jump
         self.max_step = max_step
         self.freeze_seconds = freeze_seconds
@@ -77,16 +78,19 @@ class DepthGate:
         distance = abs(depth_m - self.reference)
         jump = depth_m > 0 and self.reference > 0 and distance > self.max_jump
         samples = self.palm_jump_samples
-        if (jump and palm_supported and not track.get('bridged', False)
-                and distance <= 2 * self.max_jump
-                and depth_m <= self.desired_depth + PALM_SUPPORTED_MARGIN_M):
+        measured_jump = (jump and palm_supported and not track.get('bridged', False)
+                         and depth_m <= self.desired_depth + PALM_SUPPORTED_MARGIN_M)
+        direct_jump = self.direct_palm_depth and measured_jump
+        if measured_jump and not direct_jump and distance <= 2 * self.max_jump:
             if samples and now <= samples[-1][0]:
                 samples.clear()
             samples.append((now, depth_m))
         else:
             samples.clear()
-        confirmed = False
-        if jump:
+        confirmed = direct_jump
+        if direct_jump:
+            track['depth_status'] = '掌内多点确认'
+        elif jump:
             if (len(samples) == samples.maxlen and now - samples[0][0] <= .12
                     and max(d for _, d in samples) - min(d for _, d in samples) <= PALM_CLUSTER_SPREAD_M):
                 depth_m = float(np.median([d for _, d in samples]))
@@ -106,7 +110,7 @@ class DepthGate:
                 if depth_m > 0.0:
                     track['depth_status'] = '等待实测深度参考'
                     depth_m = 0.0
-            else:
+            elif not self.direct_palm_depth:
                 self.reacquisition.append(depth_m)
                 if max(self.reacquisition) - min(self.reacquisition) > self.max_jump:
                     self.reacquisition = [depth_m]
