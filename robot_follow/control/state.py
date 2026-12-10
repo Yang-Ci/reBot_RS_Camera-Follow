@@ -45,6 +45,34 @@ class ServoState:
     ff_scale_now: float = 0.0
     slow_active: bool = False
 
+    def reset(self):
+        """Reset transient tracking/filter state on pause or target loss."""
+        self.actual_velocity = np.zeros(6)
+        self.prev_cmd_vel[:] = 0.0
+        self.prev_target_cam = None
+        self.prev_camera_twist[:] = 0.0
+        self.prev_command_joints = None
+        self.kf_last_seq = -1
+        self.kf_time = 0.0
+        self.kf_reject_count = 0
+        self.kf_rejected_now = False
+        self.ff_moving = False
+        self.slow_palm_seq = None
+        self.slow_palm_since = 0.0
+        self.ff_exit_count = 0
+        self.hold_latch = None
+        self.hold_world = None
+        self.slow_active = False
+        self.static_hold_now = False
+        self.last_joint_speed = 0.0
+        self.settled_frames = 0
+        self.reach_att = 1.0
+        self.target_vel_f = np.zeros(3)
+        self.in_deadband = False
+        self.coast_offset[:] = 0.0
+        self.coast_vel[:] = 0.0
+        self.coast_err = 1e9
+
     def confirm_slow_palm(self, low, seq, now, valid):
         """Brake on the first low reading. Confirm on another frame or after 40 ms."""
         if not valid:

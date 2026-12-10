@@ -887,34 +887,12 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.control_status["active"] = False
         else:
             context.stationary_joint_hold_active[0] = False
-            context.servo_state.actual_velocity = np.zeros(6)
-            context.servo_state.prev_cmd_vel[:] = 0.0
-            context.servo_state.prev_target_cam = None
-            context.servo_state.prev_camera_twist[:] = 0.0
-            context.servo_state.prev_command_joints = None
+            context.servo_state.reset()
             context.kf.reset()
-            context.servo_state.kf_last_seq = -1
-            context.servo_state.kf_time = 0.0
-            context.servo_state.kf_reject_count = 0
-            context.servo_state.ff_moving = False
-            context.servo_state.slow_palm_seq = None
-            context.servo_state.ff_exit_count = 0
-            context.servo_state.hold_latch = None
-            context.servo_state.hold_world = None
             context.lead_gate.reset()
             context.fast_start.reset()
-            context.servo_state.slow_active = False
             context.axis_q_gate.reset()
             context.static_vel_hold.reset()
-            context.servo_state.static_hold_now = False
-            context.servo_state.last_joint_speed = 0.0
-            context.servo_state.settled_frames = 0
-            context.servo_state.reach_att = 1.0
-            context.servo_state.target_vel_f = np.zeros(3)
-            context.servo_state.in_deadband = False
-            context.servo_state.coast_offset[:] = 0.0
-            context.servo_state.coast_vel[:] = 0.0
-            context.servo_state.coast_err = 1e9
             context.robot.hold()
             with context.lock:
                 context.control_status["joint_speed"] = 0.0
