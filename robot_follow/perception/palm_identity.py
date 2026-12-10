@@ -92,8 +92,14 @@ class PalmIdentity:
                 self.empty_since = now
             if now - self.empty_since >= .55:
                 self.target = self.other = None
-            self.allow_bridge = (self.target is not None and now - self.seen <= .15
-                                 and now - self.crowded_at > .30 and self.state in ('locked', 'gap'))
+            # A resolved second hand outside the owner's LK patch need not interrupt
+            # a short detector dropout. Keep the deadline tied to the last RGB match.
+            separated = (self.target is not None and self.other is not None
+                         and np.linalg.norm(self.target.xy - self.other.xy)
+                         > max(.18, self.target.span + self.other.span))
+            self.allow_bridge = (self.target is not None and 0 <= now - self.seen <= .20
+                                 and (now - self.crowded_at > .30 or separated)
+                                 and self.state in ('locked', 'gap'))
             self.state = 'gap' if self.allow_bridge else 'missing'
             return None
         self.empty_since = None

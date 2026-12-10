@@ -577,7 +577,10 @@ def _run(resources):
                 print(f'[反馈] HOME 缓存核对失败，使用 5 Hz 逐轴反馈：{exc}', flush=True)
         try:
             paced = not cached and args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i')
-            feedback_sampler = ActualFeedbackSampler(robot, hz=feedback_hz, cached=cached, paced=paced).start()
+            feedback_sampler = ActualFeedbackSampler(
+                robot, hz=feedback_hz, cached=cached, paced=paced,
+                log_velocity=args.camera == 'gemini305' and diag_recorder is not None,
+            ).start()
             resources.feedback_sampler = feedback_sampler
             source = 'SDK 缓存' if cached else '逐轴读取' if paced else '直接读取'
             print(f'[反馈] {source}，目标 {feedback_hz:g} Hz', flush=True)

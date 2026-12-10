@@ -186,7 +186,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
     target_desired = np.array([0.0, 0.0, context.desired_depth])
     last_cached_stamp = None
     reset_after_home = False
-    palm_filter = PalmStabilizer() if context.stabilize_palm else None
+    palm_filter = PalmStabilizer(median_of_three=True) if context.stabilize_palm else None
     palm_brake = PalmDecelerationBrake() if context.stabilize_palm else None
     flow_limit = OpticalFlowSpeedLimit() if context.stabilize_palm else None
     depth_recovery = DepthTargetRecovery(target_desired, allow_new_position=context.allow_new_palm_position)
@@ -213,6 +213,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
               float(np.clip(t0 - last_loop_time, 1e-3, 0.06)))
         last_loop_time = t0
         q_cmd_log = None
+        qd_cmd_log = None
         context.servo_state.static_hold_now = False
         compensated_speed_log = None
 
@@ -350,13 +351,12 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 else:
                     dt_meas = float(np.clip(meas_time - context.servo_state.kf_time, 1e-3, 0.50))
                     predicted = context.kf.position() + context.kf.velocity() * dt_meas
-                    innov = float(np.linalg.norm(observed_target - predicted))
+                    measurement = palm_input if palm_input is not None else observed_target
+                    innov = float(np.linalg.norm(measurement - predicted))
                     gate = (0.06 + 2.0 * float(np.linalg.norm(context.kf.velocity()))
                             * dt_meas)
                     if innov > gate:
-                        target_cam = observed_target
-                        if palm_filter is not None:
-                            palm_filter.reset()
+                        target_cam = measurement
                         palm_input = None
                         if settings.kf_axis_adapt_enable:
                             context.axis_q_gate.reset()
@@ -856,6 +856,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 context.servo_state.prev_command_joints = current_joints.copy()
 
                 context.robot.joint_vel_cmd(joint_vel)
+                qd_cmd_log = joint_vel
                 with context.lock:
                     context.control_status["joint_speed"] = float(np.linalg.norm(joint_vel))
                     _status = "贴墙滑动中" if wall_touch else ""
@@ -1002,7 +1003,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 row[f"target_{'xyz'[axis]}"] = target_values[axis]
             if q_cmd_log is None:
                 q_cmd_log = context.robot.get_command_pos()  # 仅读内存，待机时也记录当前指令
+            motor_velocity = feedback.get("motor_velocity") if feedback_fresh else None
             for joint in range(6):
+                row[f"qd_cmd_rad_s_{joint + 1}"] = qd_cmd_log[joint] if qd_cmd_log is not None else ""
+                row[f"qd_motor_rad_s_{joint + 1}"] = motor_velocity[joint] if motor_velocity is not None else ""
                 row[f"q_cmd_{joint + 1}"] = q_cmd_log[joint]
                 row[f"q_act_{joint + 1}"] = (
                     feedback["actual"][joint] if feedback_fresh else "")

@@ -275,7 +275,7 @@ class RebotAdapter:
         """
         return np.deg2rad(self.io.read_joint_positions_deg())
 
-    def read_recent_joint_positions(self):
+    def _read_joint_cache(self):
         """Read SDK reply caches without sending CAN requests. Time the oldest axis."""
         started = time.monotonic()
         motors = self.io.arm.motors[:6]
@@ -289,13 +289,23 @@ class RebotAdapter:
                 or time.monotonic() - stamp > 0.040
                 or not np.all(np.isfinite(actual))):
             raise RuntimeError('关节反馈缓存无效或过期')
+        return actual, stamp, samples
+
+    def read_recent_joint_positions(self):
+        actual, stamp, _ = self._read_joint_cache()
         return actual, stamp
 
-    def get_cached_feedback(self):
-        actual, stamp = self.read_recent_joint_positions()
+    def get_cached_feedback(self, *, include_velocity=False):
+        actual, stamp, samples = self._read_joint_cache()
         command = self.get_command_pos()
         if not np.all(np.isfinite(command)) or time.monotonic() - stamp > 0.040:
             raise RuntimeError('关节反馈缓存无效或过期')
+        if include_velocity:
+            values = [getattr(s.state, 'vel', None) for s in samples]
+            velocity = (np.array(values, dtype=float)
+                        if all(isinstance(v, (int, float, np.floating)) and np.isfinite(v)
+                               for v in values) else None)
+            return actual, command, stamp, velocity
         return actual, command, stamp
 
     def get_paced_feedback(self, stop_event):
