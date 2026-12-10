@@ -113,6 +113,41 @@ class DepthRecoveryTests(unittest.TestCase):
         np.testing.assert_array_equal(gate.apply(measurement, w, True, measurement=measurement), command)
         np.testing.assert_array_equal(gate.reference, measurement)
 
+    def test_relocated_moving_palm_blends_in_after_five_distinct_measurements(self):
+        neutral = np.array([0., 0., .35])
+        gate = DepthTargetRecovery(neutral, allow_new_position=True)
+        gate.apply(neutral, 1., True)
+        start = neutral + [-.16, -.1, .02]
+        gate.update(start, True, True, 1, .01)
+        for i in range(5):
+            point = start + [i*.016, i*.007, 0.]
+            w = gate.update(point, True, False, 2+i, 1.+.04*i, measured_at=.5+.04*i)
+            if i < 4:
+                self.assertTrue(gate.holding)
+                gate.update(point, True, False, 2+i, 1.01+.04*i, measured_at=.5+.04*i)
+                self.assertTrue(gate.holding)
+        self.assertFalse(gate.holding)
+        self.assertEqual(w, 0.)
+        np.testing.assert_array_equal(gate.apply(point, w, True, measurement=point), neutral)
+
+    def test_moving_recovery_requires_continuous_trusted_depth(self):
+        neutral = np.array([0., 0., .35])
+        for fault in ('missing', 'frozen', 'bridged', 'skip', 'backwards', 'jump', 'reversal'):
+            with self.subTest(fault=fault):
+                gate = DepthTargetRecovery(neutral, allow_new_position=True)
+                p = neutral + [.16,.10,0.]
+                gate.apply(neutral, 1., True)
+                gate.update(p, True, True, 0, .01)
+                for i in range(5):
+                    point = p + [i*.018, 0., 0.]
+                    if i == 2 and fault in ('jump', 'reversal'):
+                        point = point + ([0., 0., .08] if fault == 'jump' else [-.035, 0., 0.])
+                    gate.update(point, not (fault == 'missing' and i == 2), fault == 'frozen' and i == 2,
+                                i+1+(fault == 'skip' and i>=2), .1+.04*i,
+                                bridged=fault == 'bridged' and i == 2,
+                                measured_at=.1+.04*i-(.08 if fault == 'backwards' and i == 2 else 0.))
+                self.assertTrue(gate.holding)
+
     def test_new_position_requires_stable_measured_frames_and_blends_from_neutral(self):
         neutral = np.array([0., 0., .35])
         gate = DepthTargetRecovery(neutral, allow_new_position=True)

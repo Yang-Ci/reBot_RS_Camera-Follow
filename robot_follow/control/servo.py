@@ -285,7 +285,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             waiting_for_frame = stale_observation and 0.0 <= t0 - pub_time <= settings.target_stale_s
             recovery_weight = depth_recovery.update(
                 target_cam, visible, frozen_meas or lateral_only, obs_seq, t0,
-                bridged=bridged, waiting_for_frame=waiting_for_frame)
+                bridged=bridged, waiting_for_frame=waiting_for_frame, measured_at=obs_time)
             if depth_recovery.holding and not was_holding:
                 # The next accepted position starts a new track with zero velocity.
                 context.kf.reset()
