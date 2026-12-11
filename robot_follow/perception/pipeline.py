@@ -23,6 +23,8 @@ class HandFrame:
     world_landmarks: Any = None
     detected_hands: int | None = None
     identity_state: str = ''
+    palm: object | None = None
+    candidates: tuple = ()
 
     @property
     def target_wait(self):
@@ -186,4 +188,6 @@ class HandPipeline:
             track['depth_source'] = 'palm_interior' if palm_supported else 'center' if center_depth > 0 else ''
         world = getattr(self.detector, 'world_landmarks', None) if landmarks is not None else None
         return HandFrame(track, landmarks, detection_finished, (u, v) if u is not None else None, world,
-                         self.detector.detected_count if identity else None, identity.state if identity else '')
+                         self.detector.detected_count if identity else None, identity.state if identity else '',
+                         identity.target if identity and landmarks is not None else None,
+                         identity.candidates if identity else ())

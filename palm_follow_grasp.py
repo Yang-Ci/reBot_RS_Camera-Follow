@@ -437,6 +437,8 @@ def _run(resources):
     control_status = {"joint_speed": 0.0, "error": "", "active": False}
 
     bearing_depth = args.camera == 'gemini305' and not args.linear_palm_filter
+    observation.guard_pinch = bool(robot is not None and follow_enabled and bearing_depth
+                                   and runtime_config.kf_enable and grasp_cfg['gripper']['enabled'])
     if follow_enabled:
         print(f"跟随参数: 距离 {desired_depth}m  "
               f"gain(x/y/z)={lambda_gain_xyz.tolist()}  "
@@ -621,6 +623,8 @@ def _run(resources):
             apply_stationary_joint_hold=apply_stationary_joint_hold,
             table_safety_enabled=(args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i')),
             gripper_bounds=(gripper_closed_deg, gripper_open_deg),
+            owner_gripper=gripper_mapper if observation.guard_pinch else None,
+            gripper_move_threshold=move_speed_thresh,
             allow_new_palm_position=(args.camera == "gemini305"),
             stabilize_palm=(args.camera == "gemini305"),
             boundary_home_speed=min(args.home_speed, 15.) if args.camera == 'gemini305' else 0.,

@@ -22,6 +22,14 @@ class TargetObservation:
     visible: bool = False
     bridged: bool = False
 
+    guard_pinch: bool = False
+    pinch_sequence: int = 0
+    pinch_sample: tuple | None = None
+
+    def publish_pinch(self, sample):
+        self.pinch_sequence += 1
+        self.pinch_sample = sample
+
     recovery_palm: Palm | None = None
     recovery_rival: object | None = None
     measured_palm: Palm | None = None

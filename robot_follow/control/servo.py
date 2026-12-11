@@ -71,6 +71,8 @@ class ServoContext:
     pause_outside_workspace: Callable[..., Any]
     apply_stationary_joint_hold: Callable[..., Any]
     table_safety_enabled: bool = False
+    owner_gripper: Any = None
+    gripper_move_threshold: float = 0.
     gripper_bounds: tuple = (None, None)
     allow_new_palm_position: bool = False
     stabilize_palm: bool = False
@@ -193,6 +195,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
     depth_recovery = DepthTargetRecovery(target_desired, allow_new_position=context.allow_new_palm_position)
     continuity = (PalmContinuity()
                   if settings.kf_enable and isinstance(context.kf, BearingDepthEKF) else None)
+    last_pinch_sequence = 0
     while not context.stop_ctrl.is_set():
         while not context.web_commands.empty():
             requested = context.web_commands.get_nowait()
@@ -227,6 +230,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             target_cam = (None if context.observation.position_cam is None
                           else np.array(context.observation.position_cam, dtype=np.float64))
             observed_target = target_cam
+            pinch_sequence = context.observation.pinch_sequence
+            pinch_sample = context.observation.pinch_sample
             measured_point = context.observation.measured_point
             measured_palm = context.observation.measured_palm
             other_palm = context.observation.other_palm
@@ -285,6 +290,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 following = False
 
         rejected = False
+        fresh = False
         if continuity is not None:
             if following:
                 raw = np.asarray(measured_point) if measured_point is not None else observed_target
@@ -977,6 +983,29 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             context.control_status["target_seq"] = obs_seq
             context.control_status["target_frozen"] = frozen_meas
             context.control_status["slow_active"] = context.servo_state.slow_active
+        # The servo owns the mapper in combined 305 EKF mode. Both decisions
+        # refer to the same camera snapshot, including frames with no valid depth.
+        if context.owner_gripper is not None and pinch_sequence != last_pinch_sequence:
+            with context.lock:
+                mapper = context.owner_gripper
+                if pinch_sequence != last_pinch_sequence + 1:
+                    mapper.clear_observation()
+                last_pinch_sequence = pinch_sequence
+                allowed = (following and context.control.following and not context.control.servo_failed
+                           and not context.control.returning_home and not waiting_for_feedback
+                           and context.observation.pinch_sequence == pinch_sequence and pinch_sample is not None
+                           and 0 <= time.monotonic() - pinch_sample[0] <= settings.target_stale_s and continuity is not None
+                           and continuity.permits_pinch(pinch_sample[1], fresh=fresh, rejected=rejected))
+                if allowed:
+                    _, _, pinch_px, landmarks, world = pinch_sample
+                    if mapper.update_from_hand(pinch_px, landmarks, world):
+                        moving = context.control_status["joint_speed"] > context.gripper_move_threshold
+                        candidate = mapper.candidate(moving)
+                        if candidate is not None:
+                            context.robot.set_gripper_deg(candidate)
+                            mapper.committed(candidate)
+                else:
+                    mapper.clear_observation()
         publish_live = (context.live_publisher is not None
                         and context.live_publisher.due(t0))
         if context.diag_recorder is not None or publish_live:
@@ -997,6 +1026,9 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 q_scale_log = np.full(3, float(q_scale_log))
             row = {
                 **frame_fields, "motion_mode": motion_mode,
+                "identity_decision": (continuity.decision if continuity and following else ""),
+                "identity_reject_count": continuity.rejected if continuity and following else "",
+                "identity_match_count": continuity.match_count if continuity and following else "",
                 "host_time": f"{t0:.6f}", "dt_s": f"{dt:.6f}",
                 "obs_time": obs_time if visible else "",
                 "obs_bridged": int(bridged),

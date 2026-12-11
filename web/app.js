@@ -313,6 +313,9 @@
       const response = await fetch('/api/robot/presets', {cache:'no-store'}), data = await response.json();
       if (!response.ok) throw Error(data.error || '读取速度配置失败');
       speedPresets = data;
+      const revision = $('robotRevision');
+      revision.hidden = !data.revision;
+      revision.textContent = data.revision ? '设备版本 ' + data.revision.slice(0, 8) : '';
       if (!controllerState.running) selectSpeedPreset();
       updateRobotButtons();
     } catch (error) { speedPresets = null; robotMessage(error.message, true); updateRobotButtons(); }

@@ -60,7 +60,7 @@ class ServoComponentsTests(unittest.TestCase):
 
     def test_ekf_lateral_rest_jitter_and_motion_onset(self):
         for depth in (.35, .65):
-            for seed in (304, 1, 11, 22):
+            for seed in (304, *range(30)):
                 with self.subTest(depth=depth, seed=seed):
                     cfg = FollowConfiguration()
                     cfg.apply_follow_cfg(cfg.load_follow_cfg(ROOT / 'config/follow.yaml'))

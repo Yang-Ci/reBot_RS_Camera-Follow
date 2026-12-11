@@ -17,6 +17,13 @@ sys.path.insert(0, str(ROOT))
 from robot_process import RobotProcess, speed_presets, validate_motion_settings
 from telemetry import read_latest_state, state_from_row
 
+def installed_revision():
+    marker = PROJECT / '.deployed-revision'
+    if marker.is_file():
+        return marker.read_text(encoding='ascii').strip()
+    return None
+
+
 controller = RobotProcess(PROJECT)
 ASSETS = PROJECT / 'assets'
 
@@ -181,7 +188,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(200, homes_response())
         if urlparse(self.path).path == '/api/robot/presets':
             try:
-                return self.send_json(200, {'presets': speed_presets(PROJECT),
+                return self.send_json(200, {'revision': installed_revision(), 'presets': speed_presets(PROJECT),
                                             'gemini305': speed_presets(PROJECT, 'gemini305')})
             except Exception as exc:
                 return self.send_json(503, {'error': f'无法读取速度配置: {exc}'})

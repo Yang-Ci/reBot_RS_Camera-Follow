@@ -18,6 +18,7 @@ class Palm:
     excluded_track: object | None = None
     returned_from: object | None = None
     image_height: float | None = None
+    track_number: int | None = None
 
     def texture_score(self, anchor):
         if self.texture is None or anchor is None or anchor.texture is None:
@@ -139,6 +140,8 @@ class PalmIdentity:
     """Require one unambiguous hand to acquire, then follow its local trajectory."""
     def __init__(self):
         self.target = None
+        self.candidates = ()
+        self.track_number = 0
         self.velocity = np.zeros(2)
         self.seen = 0.
         self.empty_since = None
@@ -209,6 +212,7 @@ class PalmIdentity:
         return None
 
     def select(self, palms, detected, now):
+        self.candidates = tuple(palms)
         self.reacquired = False
         self.allow_bridge = False
         solo = detected == 1 and len(palms) == 1
@@ -316,6 +320,9 @@ class PalmIdentity:
                 continuous = (step <= min(.12, .035 + 1.0 * dt) and .65 <= span_ratio <= 1.55
                               and palm.depth > 0 and self.target.depth > 0
                               and abs(palm.depth - self.target.depth) < .055)
+        if not continuous:
+            self.track_number += 1
+        palm.track_number = self.track_number
         palm.visual_track = self.target.visual_track if continuous else object()
         if self.target is not None and not self.reacquired and .001 <= dt <= .15:
             self.velocity = .5 * self.velocity + .5 * np.clip((palm.xy-self.target.xy)/dt, -1.5, 1.5)

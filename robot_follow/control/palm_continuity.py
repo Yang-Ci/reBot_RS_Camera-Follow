@@ -27,6 +27,8 @@ class PalmContinuity:
         self.stamp = self.sequence = None
         self.rejected = self.matches = 0
         self.holding = False
+        self.decision = "waiting"
+        self.match_count = 0
         self.frame_stamp = None
         self.blocked = False
         self.identity_track = None
@@ -165,10 +167,20 @@ class PalmContinuity:
                                 .65 * distance * max(np.linalg.norm(self.return_direction), 1e-6))
         return self.matches >= 3 and moving_confirmed
 
+    def permits_pinch(self, palm, *, fresh, rejected):
+        if palm is None or self.palm is None or self.holding or self.blocked:
+            return False
+        if fresh:
+            return not rejected and palm is self.palm
+        return (palm.visual_track is not None and palm.visual_track is self.palm.visual_track
+                and not (palm.side and self.palm.side and palm.side != self.palm.side))
+
     def observe(self, point, palm, other, sequence, stamp, velocity, *, fresh, predicted=None):
         """Return False for every control tick using a rejected or unconfirmed frame."""
         self.resumed = False
         if not fresh:
+            self.decision = "no_fresh_depth"
+            self.match_count = 0
             self.matches = 0
             self.rejected = 0
             self.return_track = None
@@ -183,6 +195,8 @@ class PalmContinuity:
             self.rejected = self.matches = 0
             self.return_track = None
             self.identity_votes = 0
+        self.match_count = 0
+        self.decision = "accepted"
         self.frame_stamp = stamp
         self.sequence = sequence
         if self.reference is not None:
@@ -215,12 +229,17 @@ class PalmContinuity:
                 owner_match |= range_return and not competitor
             if self.holding or long_gap or (not (close or visual_match) or competitor):
                 if not self._confirm_return(point, palm, stamp, dt, offset, error, visual_match, competitor, owner_match):
+                    self.match_count = max(self.matches, self.identity_votes)
+                    self.decision = ("competing_palm" if competitor else
+                                     "confirming_return" if self.match_count else "unmatched_jump")
                     self.blocked = True
                     self.rejected += 1
                     if not self.holding and self.rejected >= self.reject_limit:
                         self.holding = True
                         self.matches = self.identity_votes = 0
                     return False
+                self.match_count = max(self.matches, self.identity_votes)
+                self.decision = "confirmed_return"
                 self.resumed = self.holding or long_gap or range_return
         self.return_track = self.return_origin = None
         self.rejected = self.matches = self.identity_votes = 0

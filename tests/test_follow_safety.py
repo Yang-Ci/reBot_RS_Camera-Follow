@@ -411,6 +411,11 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         self.context.stabilize_palm = True
         self.context.allow_new_palm_position = True
         self.context.stationary_joint_hold = False
+        mapper = self.context.owner_gripper = mock.Mock()
+        mapper.update_from_hand.return_value = True
+        mapper.candidate.return_value = 20.
+        self.robot.set_gripper_deg = mock.Mock()
+        owner_track, rival_track = object(), object()
         rows = []
         self.context.diag_recorder = types.SimpleNamespace(log=rows.append)
         self.thread = threading.Thread(target=run_servo_loop,
@@ -421,10 +426,14 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         def publish(x, depth=.35, *, bridged=False, frozen=False):
             with self.lock:
                 self.observation.position_cam = [x, 0., depth]
-                self.observation.measured_palm = Palm(0, np.array([.5 + x, .3]), .1, 'Right', depth)
+                palm = Palm(0, np.array([.5 + x, .3]), .1, 'Right', depth)
+                palm.visual_track = rival_track if x < 0 else owner_track
+                self.observation.measured_palm = None if frozen else palm
                 self.observation.bridged = bridged
                 self.observation.frozen = frozen
                 self.observation.observed_at = time.monotonic()
+                sample = (self.observation.observed_at, palm, 12., (), ())
+                self.observation.publish_pinch(None if bridged else sample)
                 self.observation.sequence += 1
                 seq = self.observation.sequence
             self.wait_for(lambda: sum(r['seq'] == seq for r in rows) >= 2)
@@ -432,9 +441,15 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
 
         owner = publish(.03)
         self.assertTrue(owner['following'])
+        self.robot.set_gripper_deg.assert_called_once_with(20.)
+        publish(.03, frozen=True)
+        self.assertEqual(self.robot.set_gripper_deg.call_count, 2)
+        publish(-.17, .42, frozen=True)
+        self.assertEqual(self.robot.set_gripper_deg.call_count, 2)
         # A short burst must recover immediately on the next good measurement.
         for _ in range(5):
             self.assertNotIn('等待原手', publish(-.17, .42)['error'])
+        self.assertEqual(self.robot.set_gripper_deg.call_count, 2)
         self.assertNotIn('等待原手', publish(.03)['error'])
         for count in range(1, 10):
             row = publish(-.17, .42)
@@ -451,7 +466,15 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
             row = publish(x, depth, bridged=bridged, frozen=frozen)
             self.assertIn('等待原手', row['error'])
             self.assertEqual(row['joint_speed'], 0.)
+        self.assertEqual(self.robot.set_gripper_deg.call_count, 3)
         self.assertNotIn('等待原手', publish(.032)['error'])
+        self.assertEqual(self.robot.set_gripper_deg.call_count, 4)
+        restored = next(i for i, row in enumerate(rows) if row['seq'] == self.observation.sequence)
+        self.assertEqual(rows[restored]['identity_decision'], 'confirmed_return')
+        self.assertGreaterEqual(rows[restored]['identity_match_count'], 3)
+        self.assertAlmostEqual(rows[restored]['target_x'], rows[restored-1]['target_x'])
+        self.assertEqual(rows[restored]['joint_speed'], 0.)
+        self.assertGreater(mapper.clear_observation.call_count, 6)
         self.assertTrue(self.control.following)
         self.assertAlmostEqual(self.context.kf.position()[0], .032)
         speeds = [publish(.032 + .003 * i)['joint_speed'] for i in range(1, 32)]

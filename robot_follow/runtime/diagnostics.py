@@ -26,13 +26,14 @@ DIAG_FIELDS = [
     "gripper_cmd_deg", "gripper_closed_deg", "gripper_open_deg",
     "obs_bridged", "obs_stale", "frame_id", "hand_mode", "hand_source", "depth_source", "depth_status", "motion_mode",
     *(f"{name}_{i}" for name in ("qd_cmd_rad_s", "qd_motor_rad_s") for i in range(1, 7)),
+    "identity_decision", "identity_reject_count", "identity_match_count",
     "palm_brake_scale", "optical_flow_speed_scale",
 ]
 
 
 HAND_FRAME_FIELDS = ("detected_hands", "identity_state", "frame_id", "obs_time", "hand_mode", "hand_source", "u", "v",
                      "depth_center_m", "depth_raw_m", "depth_source", "depth_status",
-                     "following", "motion_at_capture", "motion_detail")
+                     "following", "motion_at_capture", "motion_detail", "candidate_palms", "selected_index", "visual_track")
 
 
 class DiagnosticRecorder:

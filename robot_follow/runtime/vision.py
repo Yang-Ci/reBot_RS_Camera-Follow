@@ -1,5 +1,6 @@
 """Run the camera, hand tracking, gripper and optional local display."""
 
+import json
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -100,7 +101,8 @@ def run_vision(context: VisionContext):
                 raw_timestamp_s, frame_arrival_time)
             _t1 = time.perf_counter()
             if color_image is None:
-                context.gripper_mapper.clear_observation()
+                if not context.observation.guard_pinch:
+                    context.gripper_mapper.clear_observation()
                 summary = depth_diagnostics.record(None, frame_arrival_time, no_frame=True)
                 if summary:
                     print(summary, flush=True)
@@ -110,6 +112,8 @@ def run_vision(context: VisionContext):
                 # 不能把最后一次 visible=True 永久留在共享状态中。
                 with context.lock:
                     context.observation.visible = False
+                    if context.observation.guard_pinch:
+                        context.observation.publish_pinch(None)
                     if record_status:
                         context.observation.frame_fields = dict(context.observation.frame_fields,
                             hand_mode='missing', hand_source='none', depth_source='', depth_status='相机无帧')
@@ -157,12 +161,21 @@ def run_vision(context: VisionContext):
             ms_grab = 0.9 * ms_grab + 0.1 * (_t1 - _t0) * 1000
             ms_det = 0.9 * ms_det + 0.1 * (hand_frame.detection_finished - _t1) * 1000
 
+            pinch_pts = None
+            pinch_sample = None
+            if (context.observation.guard_pinch and hand_frame.palm is not None and landmarks is not None
+                    and track is not None and track['lost'] == 0 and not track.get('bridged')):
+                pinch_px, p1, p2 = context.pinch_distance_px(landmarks, color_image.shape)
+                pinch_pts = (p1, p2) if p1 is not None else None
+                pinch_sample = (frame_obs_time, hand_frame.palm, pinch_px, landmarks, hand_frame.world_landmarks)
             target_publish_time = time.monotonic()
             with context.lock:
                 context.observation.publish(track, observed_at=frame_obs_time,
                                     arrived_at=frame_arrival_time,
                                     published_at=target_publish_time,
                                     hardware_time=frame_hw_time)
+                if context.observation.guard_pinch:
+                    context.observation.publish_pinch(pinch_sample if context.run_control.following else None)
                 if record_status:
                     source = 'lk' if context.observation.bridged else 'rgb' if hand_frame.pixel is not None else 'none'
                     context.observation.record_frame(track, source, target_wait=hand_frame.target_wait)
@@ -175,6 +188,12 @@ def run_vision(context: VisionContext):
                         context.resources.frame_recorder.log({
                             **context.observation.frame_fields, 'obs_time': frame_obs_time, 'u': u, 'v': v,
                             'detected_hands': hand_frame.detected_hands, 'identity_state': hand_frame.identity_state,
+                            'candidate_palms': json.dumps([
+                                dict(index=p.index, x=float(p.xy[0]), y=float(p.xy[1]), span=float(p.span),
+                                     side='' if p.inferred_side else p.side, depth_m=float(p.depth))
+                                for p in hand_frame.candidates], separators=(',', ':')),
+                            'selected_index': hand_frame.palm.index if hand_frame.palm is not None else '',
+                            'visual_track': hand_frame.palm.track_number if hand_frame.palm is not None else '',
                             'depth_center_m': track.get('depth_center_m', '') if track else '',
                             'depth_raw_m': track.get('depth_raw_m', '') if track else '',
                             'following': int(following), 'motion_at_capture': 'no_arm' if context.robot is None else mode,
@@ -204,25 +223,26 @@ def run_vision(context: VisionContext):
             # 近距/侧倾等深度易丢的场景表现得"没有反应"。
             # 因此门控只要求关键点是本帧实测（lost==0），不看深度。
             pinch_fresh = (track is not None and track['lost'] == 0)
-            pinch_pts = None
-            with context.lock:
-                gripper_allowed = (not context.run_control.servo_failed
-                                   and (not context.options.follow_enabled
-                                        or context.run_control.following))
-            if (context.options.gripper_enabled and landmarks is not None
-                    and pinch_fresh and gripper_allowed):
-                pinch_px, p1, p2 = context.pinch_distance_px(landmarks, color_image.shape)
-                pinch_pts = (p1, p2) if p1 is not None else None
-                ready = context.gripper_mapper.update_from_hand(pinch_px, landmarks, hand_frame.world_landmarks)
+            if not context.observation.guard_pinch:
+                pinch_pts = None
                 with context.lock:
-                    arm_moving = context.control_status["joint_speed"] > context.options.move_speed_threshold
-                candidate = context.gripper_mapper.candidate(arm_moving) if ready else None
-                if candidate is not None:
-                    if context.robot is not None:
-                        context.robot.set_gripper_deg(candidate)
-                    context.gripper_mapper.committed(candidate)
-            else:
-                context.gripper_mapper.clear_observation()
+                    gripper_allowed = (not context.run_control.servo_failed
+                                       and (not context.options.follow_enabled
+                                            or context.run_control.following))
+                if (context.options.gripper_enabled and landmarks is not None
+                        and pinch_fresh and gripper_allowed):
+                    pinch_px, p1, p2 = context.pinch_distance_px(landmarks, color_image.shape)
+                    pinch_pts = (p1, p2) if p1 is not None else None
+                    ready = context.gripper_mapper.update_from_hand(pinch_px, landmarks, hand_frame.world_landmarks)
+                    with context.lock:
+                        arm_moving = context.control_status["joint_speed"] > context.options.move_speed_threshold
+                    candidate = context.gripper_mapper.candidate(arm_moving) if ready else None
+                    if candidate is not None:
+                        if context.robot is not None:
+                            context.robot.set_gripper_deg(candidate)
+                        context.gripper_mapper.committed(candidate)
+                else:
+                    context.gripper_mapper.clear_observation()
 
             # Display and logging consume snapshots, never hardware interfaces.
             if time.time() - last_debug_at > 0.5:

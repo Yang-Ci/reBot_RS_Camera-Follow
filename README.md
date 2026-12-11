@@ -232,3 +232,22 @@ Gemini 2、D435i、Gemini 305 和 Gemini 336 默认使用各自 URDF 的名义�
 ```
 
 这些测试使用假设备，不能替代现场安装、相机标定和低速实机验证。日志保存在本地 `logs/`，默认不提交到仓库。
+
+### Gemini 305 回放与 Jetson 更新
+
+在仓库根目录运行以下离线验收。两段 CSV 保存了候选掌心与有效深度。测试分别检查原始轨迹和人工替换的干扰手，并将拼接的原手返回与原始记录分开。静止测试覆盖 0.35 m 和 0.65 m，每个距离 31 组噪声，阈值为横向标准差 1.5 mm。
+
+```sh
+PYTHONPATH=tests:. python -m unittest test_palm_replay test_servo_components
+python tools/run_regression.py --extended
+```
+
+发布前以设备上已部署的提交为基线生成增量包，在 Jetson 空闲时安装。首次采用该入口时从上次部署记录取得基线；后续可在网页初始化区看到设备版本。将安装脚本复制到临时目录，以便回退到较早版本。
+
+```sh
+python tools/deploy_jetson.py package --base "$installed_commit" --revision "$tested_commit" /tmp/rebot-update.tgz
+scp tools/deploy_jetson.py /tmp/rebot-update.tgz "$jetson":/tmp/
+ssh "$jetson" 'python3 /tmp/deploy_jetson.py install /tmp/rebot-update.tgz'
+```
+
+安装程序核对旧文件和包内文件的 SHA-256，备份到设备的 `~/.local/state/rebot-follow/backups/`，运行离线测试并检查网页服务。安装或检查失败会恢复旧文件。要主动回退，用当前提交作 `--base`、上一版本作 `--revision` 生成反向包，再执行相同的安装命令。

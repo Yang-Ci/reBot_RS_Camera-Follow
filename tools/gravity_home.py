@@ -15,7 +15,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from rebot_adapter import RebotAdapter
 from robot_follow.runtime.gravity_session import GravitySession
 from robot_follow.runtime.telemetry import LiveTelemetryPublisher, PhaseTelemetry
 
@@ -51,6 +50,7 @@ def main():
     phase = None
     stopped = False
     try:
+        from rebot_adapter import RebotAdapter
         robot = RebotAdapter()
         # RebotAdapter's SDK installs its own handlers during initialization.
         for sig in (signal.SIGINT, signal.SIGTERM):
