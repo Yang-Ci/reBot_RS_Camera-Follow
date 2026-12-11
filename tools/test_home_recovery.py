@@ -89,7 +89,7 @@ class HomeRecoveryTests(unittest.TestCase):
         arm.io.send_joint_positions_deg.assert_not_called()
         arm.io.arm.set_max_speeds.assert_not_called()
 
-    def test_home_timeout_keeps_low_speed_and_reports_both_errors(self):
+    def test_unfinished_command_times_out_and_keeps_low_speed(self):
         arm = RebotAdapter.__new__(RebotAdapter)
         arm.q_min, arm.q_max = self.lo, self.hi
         arm._q_target = self.current.copy()
@@ -97,12 +97,19 @@ class HomeRecoveryTests(unittest.TestCase):
                                  send_joint_positions_deg=mock.Mock(), gripper_deg=0.)
         arm.get_command_pos = mock.Mock(return_value=self.current.copy())
         arm.get_current_pos = mock.Mock(return_value=self.current.copy())
-        with mock.patch('rebot_adapter.time.time', side_effect=[0., 0., 2.]), \
-             mock.patch('rebot_adapter.time.sleep'):
-            with self.assertRaisesRegex(TimeoutError, '指令误差.*实际误差'):
-                arm.move_to_joints(self.home, speed_deg_s=4, timeout=1,
-                                   allow_limit_recovery=True, raise_on_timeout=True)
-        arm.io.arm.set_max_speeds.assert_called_once_with([4.] * 6 + [500.])
+        for tolerance, message in ((2., '指令误差.*实际误差'), (None, 'HOME 指令轨迹等待超时')):
+            with self.subTest(tolerance=tolerance):
+                arm.io.arm.set_max_speeds.reset_mock()
+                arm.get_current_pos.reset_mock()
+                with mock.patch('rebot_adapter.time.time', side_effect=[0., 0., 2.]), \
+                     mock.patch('rebot_adapter.time.sleep'):
+                    with self.assertRaisesRegex(TimeoutError, message):
+                        arm.move_to_joints(self.home, speed_deg_s=4, timeout=1,
+                                           actual_tolerance_deg=tolerance,
+                                           allow_limit_recovery=True, raise_on_timeout=True)
+                arm.io.arm.set_max_speeds.assert_called_once_with([4.] * 6 + [500.])
+                if tolerance is None:
+                    arm.get_current_pos.assert_not_called()
 
     def test_compensated_command_arrives_only_at_actual_home(self):
         arm = RebotAdapter.__new__(RebotAdapter)

@@ -536,6 +536,7 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         def move(goal, **opts):
             np.testing.assert_array_equal(goal, self.context.home_joint_pos)
             self.assertTrue(opts['synchronized_home'])
+            self.assertIsNone(opts['actual_tolerance_deg'])
             self.assertFalse(opts['cancel_requested']())
             self.robot.q = goal.copy()
         self.exercise_boundary(move)

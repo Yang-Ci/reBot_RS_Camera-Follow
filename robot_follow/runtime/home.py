@@ -58,16 +58,19 @@ def initialize_home(robot: RobotControl, home: np.ndarray, options: HomeOptions,
                          timeout=25.0 if near_limit else 15.0,
                          synchronized_home=True, cancel_requested=cancel_requested,
                          allow_limit_recovery=near_limit,
-                         actual_tolerance_deg=tolerance,
+                         actual_tolerance_deg=tolerance if near_limit else None,
                          require_exact_target=near_limit,
                          raise_on_timeout=True, report_progress=True,
                          actual_target_rad=home)
     time.sleep(0.5)
     actual_home = robot.get_current_pos()
-    error = verify_home_joint_position(actual_home, home, tolerance)
+    error = verify_home_joint_position(actual_home, home, tolerance if near_limit else None)
     if near_limit and actual_home[1] < near_limit_j2_floor(home[1], robot.q_min[1]):
         raise RuntimeError('HOME 实际 J2 低于模型安全下界')
-    print(f'[HOME] 实际关节误差（度）: {np.round(error, 2).tolist()}')
+    print(f'[HOME] 指令轨迹完成，实际关节误差（度）: {np.round(error, 2).tolist()}')
+    if not near_limit and np.any(np.abs(error) > tolerance):
+        print('[HOME] 实测偏差超过记录阈值的关节: '
+              + ', '.join(f'J{i + 1}' for i in np.flatnonzero(np.abs(error) > tolerance)))
     if near_limit:
         robot.recovery_max_speed = np.deg2rad(2.0)
         robot.set_joint_speed_cap(4.0)

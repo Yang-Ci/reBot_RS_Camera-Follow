@@ -9,6 +9,8 @@ def verify_home_joint_position(actual, target, tolerance_deg=2.0):
     if actual.shape != (6,) or target.shape != (6,) or not np.all(np.isfinite(actual)):
         raise RuntimeError('HOME 关节反馈无效')
     error_deg = np.rad2deg(actual - target)
+    if tolerance_deg is None:
+        return error_deg
     tolerance = np.broadcast_to(np.asarray(tolerance_deg, dtype=float), (6,))
     if not np.all(np.isfinite(tolerance)) or np.any(tolerance <= 0):
         raise ValueError('HOME 到位容差无效')

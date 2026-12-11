@@ -405,7 +405,7 @@ class RebotAdapter:
                        require_exact_target=False, raise_on_timeout=False,
                        report_progress=False, actual_target_rad=None,
                        synchronized_home=False, cancel_requested=None, read_actual_joints=None):
-        """关节目标；示教恢复模式允许超限关节保持原位或向限位内移动。"""
+        """发送关节目标。actual_tolerance_deg 为 None 时，以指令轨迹到位判定完成。"""
         if self.is_stopping():
             raise RuntimeError('控制器正在停机，拒绝关节运动')
         if cancel_requested is not None and cancel_requested():
@@ -417,9 +417,11 @@ class RebotAdapter:
             upper = np.maximum(upper, current)
         if wait:
             read_actual = self.get_current_pos if read_actual_joints is None else read_actual_joints
-            tolerance = np.deg2rad(np.broadcast_to(np.asarray(actual_tolerance_deg, dtype=float), (6,)))
-            if not np.all(np.isfinite(tolerance)) or np.any(tolerance <= 0):
-                raise ValueError('到位容差无效')
+            tolerance = None
+            if actual_tolerance_deg is not None:
+                tolerance = np.deg2rad(np.broadcast_to(np.asarray(actual_tolerance_deg, dtype=float), (6,)))
+                if not np.all(np.isfinite(tolerance)) or np.any(tolerance <= 0):
+                    raise ValueError('到位容差无效')
             actual_target = np.asarray(q_rad if actual_target_rad is None else actual_target_rad, dtype=float)
             if actual_target.shape != (6,) or not np.all(np.isfinite(actual_target)):
                 raise ValueError('实际到位目标无效')
@@ -453,20 +455,22 @@ class RebotAdapter:
                 report = report_progress and time.time() >= next_report
                 actual = None
                 at_target = np.max(np.abs(command - self._q_target)) < command_tolerance
-                if report or at_target:
+                if report or (at_target and (tolerance is not None or read_actual_joints is not None)):
                     actual = read_actual()
                 if report:
                     print(f'[HOME进度] {time.time()-t0:.1f}s '
                           f'指令误差(度)={np.round(np.rad2deg(command-self._q_target), 2).tolist()} '
                           f'实际误差(度)={np.round(np.rad2deg(actual-actual_target), 2).tolist()}', flush=True)
                     next_report = time.time() + 2.0
-                if at_target:
-                    if np.all(np.abs(actual - actual_target) < tolerance):
-                        arrived = True
-                        break
+                if at_target and (tolerance is None or np.all(np.abs(actual - actual_target) < tolerance)):
+                    arrived = True
+                    break
                 time.sleep(0.1)
             if not arrived and raise_on_timeout:
                 command = self.get_command_pos()
+                if tolerance is None:
+                    raise TimeoutError('HOME 指令轨迹等待超时；指令误差(度): '
+                                       f'{np.round(np.rad2deg(command-self._q_target), 2).tolist()}')
                 actual = read_actual()
                 raise TimeoutError(
                     'HOME 等待超时；指令误差(度): '

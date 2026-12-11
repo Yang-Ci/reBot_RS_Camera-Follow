@@ -77,7 +77,6 @@ class ServoContext:
     allow_new_palm_position: bool = False
     stabilize_palm: bool = False
     boundary_home_speed: float = 0.
-    home_j34_tolerance: float = 2.
     phase_telemetry: Any = None
 
 

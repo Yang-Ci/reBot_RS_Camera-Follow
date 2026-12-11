@@ -31,7 +31,7 @@ class HomeMotionTests(unittest.TestCase):
         robot = object.__new__(module.RebotAdapter)
         robot.io = SimpleNamespace(arm=self.arm, gripper_deg=6.)
         robot.q_min, robot.q_max = np.full(6, -3.), np.full(6, 3.)
-        robot.get_current_pos = robot.get_command_pos
+        robot.get_current_pos = Mock(side_effect=AssertionError('normal HOME should finish on its command'))
         start = np.array([-.09, -.12, -.21, -.24, 1.43, .44])
         goal = np.array([-37.15, 35.31, 48.21, -24.78, 8.30, -.59])
         self.arm.command_positions[:] = np.deg2rad([*start, 6.])
@@ -45,6 +45,7 @@ class HomeMotionTests(unittest.TestCase):
         with patch.object(module, 'time', SimpleNamespace(time=now, sleep=advance, monotonic=now)), \
                 patch.object(self.module, 'time', SimpleNamespace(perf_counter=now, sleep=lambda _: None)):
             robot.move_to_joints(np.deg2rad(goal), speed_deg_s=4., synchronized_home=True,
+                                 actual_tolerance_deg=None,
                                  raise_on_timeout=True, timeout=15.)
         steps = math.ceil(2.0 * max(abs(goal - start)) / 4. * self.arm.control_hz)
         self.assertGreaterEqual(len(packets), steps)

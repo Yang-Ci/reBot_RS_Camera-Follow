@@ -628,7 +628,6 @@ def _run(resources):
             allow_new_palm_position=(args.camera == "gemini305"),
             stabilize_palm=(args.camera == "gemini305"),
             boundary_home_speed=min(args.home_speed, 15.) if args.camera == 'gemini305' else 0.,
-            home_j34_tolerance=args.home_j34_tolerance,
             phase_telemetry=resources.phase_telemetry,
         )
         servo_settings = ServoSettings.from_configuration(runtime_config)

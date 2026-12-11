@@ -199,8 +199,7 @@ def return_at_boundary(context, settings, reason):
                              synchronized_home=True, cancel_requested=guard,
                              read_actual_joints=(checked_actual_joints
                                                  if getattr(context.feedback_sampler, 'cached', False) else None),
-                             actual_tolerance_deg=[2., 2., context.home_j34_tolerance,
-                                                   context.home_j34_tolerance, 2., 2.],
+                             actual_tolerance_deg=None,
                              require_exact_target=True, raise_on_timeout=True)
         if guard():
             raise InterruptedError('已取消返回 HOME')

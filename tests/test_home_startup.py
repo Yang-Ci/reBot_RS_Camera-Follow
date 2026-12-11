@@ -19,7 +19,8 @@ class HomeInitializationTests(unittest.TestCase):
 
     def test_normal_home_move_and_orientation(self):
         home = np.zeros(6)
-        robot = self.make_robot(home, home)
+        actual = np.deg2rad([-.02, .70, -2.85, -2.66, -13.92, .17])
+        robot = self.make_robot(home, actual)
         options = HomeOptions(False, 0., 3.5, 8., True)
         with mock.patch('robot_follow.runtime.home.time.sleep'):
             result = initialize_home(robot, home, options, lambda *a, **k: False, mock.Mock())
@@ -28,7 +29,7 @@ class HomeInitializationTests(unittest.TestCase):
         kwargs = robot.move_to_joints.call_args.kwargs
         self.assertEqual(kwargs['speed_deg_s'], 8.)
         self.assertFalse(kwargs['allow_limit_recovery'])
-        np.testing.assert_array_equal(kwargs['actual_tolerance_deg'], [2., 2., 3.5, 3.5, 2., 2.])
+        self.assertIsNone(kwargs['actual_tolerance_deg'])
 
     def test_near_limit_compensation_keeps_actual_target_and_speed_caps(self):
         home = np.zeros(6)
