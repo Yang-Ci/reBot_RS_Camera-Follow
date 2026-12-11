@@ -37,15 +37,31 @@ class PalmContinuity:
         """Match a moving return against a measured section of the original path."""
         if palm is None or not palm.side:
             return None
+        distant_matches = 0
+        recent_direction = None
         for anchor, descriptor, direction in reversed(self.history):
             if descriptor is None or descriptor.side != palm.side:
+                continue
+            if (palm.texture is not None and descriptor.texture is not None
+                    and palm.texture_score(descriptor) < .35):
                 continue
             ratio = point[2] * palm.span / (anchor[2] * descriptor.span)
             near_in_3d = (np.linalg.norm(point - anchor) <= .055
                           and np.isfinite(PalmIdentity.match_score(palm, descriptor, .08)))
-            same_ray = np.linalg.norm(palm.xy - descriptor.xy) <= .065
-            if .75 <= ratio <= 1.33 and (near_in_3d or same_ray):
+            if not .75 <= ratio <= 1.33:
+                continue
+            if near_in_3d:
                 return direction
+            if np.linalg.norm(palm.xy - descriptor.xy) <= .065:
+                if recent_direction is None:
+                    recent_direction = direction
+                if .67 <= point[2] / anchor[2] <= 1.5:
+                    return recent_direction
+                # At a very different depth, a single image crossing also fits
+                # a distractor. Require support from several measured path points.
+                distant_matches += 1
+                if distant_matches >= 3:
+                    return recent_direction
         return None
 
     def _identify_return(self, palm, depth, competitor, *, enforce_side):
@@ -74,7 +90,9 @@ class PalmContinuity:
                             and palm.visual_track is not self.rival_track
                             and np.linalg.norm(palm.xy - self.rival_palm.xy) > .18
                             and learned_size)
-        owner_match |= pair_match or separated_return
+        border_match = (self.palm.visual_track is not None and palm.returned_from is self.palm.visual_track
+                        and abs(palm.depth - depth) <= .06 and .75 <= size_ratio <= 1.33)
+        owner_match |= pair_match or separated_return or (border_match and not competitor)
         if competitor and not owner_match and palm.visual_track is not None:
             self.rival_track = palm.visual_track
         same_rival = self.rival_track is not None and palm.visual_track is self.rival_track
@@ -84,6 +102,20 @@ class PalmContinuity:
             competitor |= bool(palm.side and self.palm.side and not palm.inferred_side
                                and not self.palm.inferred_side and palm.side != self.palm.side)
         return owner_match, competitor
+
+    def _range_return(self, palm, depth):
+        """Validate a depth step using the independent RGB scale and centre depth."""
+        anchor = self.palm
+        if (not palm.side or palm.side != anchor.side or palm.inferred_side or anchor.inferred_side
+                or palm.depth <= 0 or anchor.depth <= 0 or abs(palm.depth - depth) > .04):
+            return False
+        depth_step = depth - self.reference[2]
+        centre_step = palm.depth - anchor.depth
+        if abs(centre_step) < .08 or centre_step * depth_step <= 0:
+            return False
+        size_ratio = palm.span * depth / (anchor.span * self.reference[2])
+        return (.86 <= size_ratio <= 1.16 and abs(depth_step) >= .10
+                and np.linalg.norm(palm.xy - anchor.xy) <= .10)
 
     def _confirm_return(self, point, palm, stamp, dt, offset, error, visual_match, competitor, owner_match):
         # Seed a returning track near the original palm; once seeded, match
@@ -174,10 +206,13 @@ class PalmContinuity:
             if predicted is not None:
                 close = close and np.linalg.norm(point - predicted) <= .06 + 2 * np.linalg.norm(step)
             long_gap = palm is not None and self.palm is not None and stamp - self.stamp > .75 and not same_track
+            range_return = (same_track and .12 <= stamp - self.stamp <= .75
+                            and other is None and self.other is None and self._range_return(palm, point[2]))
             owner_match = False
-            if palm is not None and self.palm is not None and (self.blocked or long_gap or competitor):
+            if palm is not None and self.palm is not None and (self.blocked or long_gap or competitor or range_return):
                 owner_match, competitor = self._identify_return(
                     palm, point[2], competitor, enforce_side=self.holding or long_gap)
+                owner_match |= range_return and not competitor
             if self.holding or long_gap or (not (close or visual_match) or competitor):
                 if not self._confirm_return(point, palm, stamp, dt, offset, error, visual_match, competitor, owner_match):
                     self.blocked = True
@@ -186,7 +221,7 @@ class PalmContinuity:
                         self.holding = True
                         self.matches = self.identity_votes = 0
                     return False
-                self.resumed = self.holding or long_gap
+                self.resumed = self.holding or long_gap or range_return
         self.return_track = self.return_origin = None
         self.rejected = self.matches = self.identity_votes = 0
         self.holding = False

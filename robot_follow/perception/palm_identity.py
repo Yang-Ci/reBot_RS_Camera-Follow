@@ -16,6 +16,8 @@ class Palm:
     texture: np.ndarray | None = None
     inferred_side: bool = False
     excluded_track: object | None = None
+    returned_from: object | None = None
+    image_height: float | None = None
 
     def texture_score(self, anchor):
         if self.texture is None or anchor is None or anchor.texture is None:
@@ -76,8 +78,61 @@ def candidates(result, shape, depth, scale, *, image=None):
             if len(valid) >= 8 and np.ptp(np.percentile(valid, [20, 80])) < .045:
                 z = float(np.median(valid))
         palms.append(Palm(i, xy, max(.025, span), side, z,
-                          texture=palm_texture(image, coords, width) if image is not None else None))
+                          texture=palm_texture(image, coords, width) if image is not None else None,
+                          image_height=height / width))
     return palms
+
+
+@dataclass
+class BorderReturn:
+    """A measured exit and a possible reverse crossing of the same image edge."""
+    palm: Palm
+    stamp: float
+    axis: int
+    inward: int
+    crossing: np.ndarray
+    entry: Palm | None = None
+    entry_time: float = 0.
+
+    @classmethod
+    def from_exit(cls, palm, velocity, stamp):
+        if palm is None or not palm.side or palm.inferred_side or palm.depth <= 0:
+            return None
+        edges = [(0, 0., 1), (0, 1., -1), (1, 0., 1)]
+        if palm.image_height is not None:
+            edges.append((1, palm.image_height, -1))
+        for axis, edge, inward in edges:
+            distance = inward * (palm.xy[axis] - edge)
+            speed = -inward * velocity[axis]
+            if speed > .45 and 0 <= distance <= min(.12, .70 * palm.span):
+                travel_time = distance / speed
+                if travel_time <= .12:
+                    return cls(palm, stamp, axis, inward, palm.xy + velocity * travel_time)
+        return None
+
+    def observe(self, palm, now):
+        if (palm.side != self.palm.side or palm.inferred_side or palm.depth <= 0
+                or palm.visual_track is None):
+            return False
+        if self.entry is None:
+            if not .15 <= now - self.stamp <= 1.0:
+                return False
+            span = min(palm.span, self.palm.span)
+            delta = palm.xy - self.crossing
+            size_ratio = palm.span * palm.depth / (self.palm.span * self.palm.depth)
+            if (abs(delta[1 - self.axis]) > min(.09, .65 * span)
+                    or abs(delta[self.axis]) > min(.08, .60 * span)
+                    or abs(palm.depth - self.palm.depth) > .075 or not .8 <= size_ratio <= 1.25):
+                return False
+            if palm.texture is not None and self.palm.texture is not None and not palm.matches_appearance(self.palm):
+                return False
+            self.entry, self.entry_time = palm, now
+        elif palm.visual_track is not self.entry.visual_track or now - self.entry_time > 1.25:
+            return False
+        elif self.inward * (palm.xy[self.axis] - self.entry.xy[self.axis]) >= .06:
+            # This nominates a track. Only fresh RGB-D measurements can release the EKF.
+            palm.returned_from = self.palm.visual_track
+        return True
 
 
 class PalmIdentity:
@@ -99,6 +154,7 @@ class PalmIdentity:
         self.rival = None
         self.rival_seen = 0.
         self.rival_token = None
+        self.border_return = None
 
     @staticmethod
     def match_score(palm, anchor, dt, velocity=0.):
@@ -163,9 +219,20 @@ class PalmIdentity:
         self.last_frame_time = now
         if detected > 1:
             self.crowded_at = now
+            # Near-identical overlapping proposals can be duplicate detections.
+            # A separate or unresolved second palm invalidates the crossing.
+            if self.border_return is not None and not (
+                    len(palms) == detected == 2 and palms[0].side and palms[0].side == palms[1].side
+                    and np.linalg.norm(palms[0].xy - palms[1].xy) < .035
+                    and min(palms[0].depth, palms[1].depth) > 0
+                    and abs(palms[0].depth - palms[1].depth) < .025):
+                self.border_return = None
         if not detected:
             if self.empty_since is None:
                 self.empty_since = now
+                if (self.border_return is None and self.other is None and now - self.crowded_at > .55
+                        and 0 < now - self.seen <= .15):
+                    self.border_return = BorderReturn.from_exit(self.target, self.velocity, self.seen)
             if now - self.empty_since >= .55:
                 self.target = self.other = None
             # A resolved second hand outside the owner's LK patch need not interrupt
@@ -178,6 +245,9 @@ class PalmIdentity:
                                  and self.state in ('locked', 'gap'))
             self.state = 'gap' if self.allow_bridge else 'missing'
             return None
+        if (self.border_return is not None and self.border_return.entry is not None
+                and now - self.seen > .15):
+            self.border_return = None
         self.empty_since = None
         if not palms:
             self.state = 'no_valid_palm'
@@ -258,6 +328,8 @@ class PalmIdentity:
             self.other = next((p for p in palms if p.index != palm.index), None)
         elif now - self.crowded_at > .55:
             self.other = None
+        if self.border_return is not None and not self.border_return.observe(palm, now):
+            self.border_return = None
         self.target, self.seen = palm, now
         self.state = 'locked'
         return palm.index

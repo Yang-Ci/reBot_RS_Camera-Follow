@@ -56,6 +56,59 @@ class PalmIdentityTests(unittest.TestCase):
                 gate.observe(None, None, None, i, t, velocity, fresh=False)
         np.testing.assert_allclose(gate.reference, point)
 
+    def test_border_return_after_depth_dropout_and_distractors(self):
+        # The RGB trajectory reaches the top border after the last usable depth.
+        # Depth resumes only after the palm has travelled back across the image.
+        for case in ('owner', 'wrong_side', 'wrong_edge', 'different_texture', 'two_hands', 'too_late'):
+            with self.subTest(case=case):
+                lock, gate = PalmIdentity(), PalmContinuity()
+                def palm_at(x, y, span, z, side='Left'):
+                    p = Palm(0, np.array([x, y]), span, side, z)
+                    p.texture = np.array([1., 0.])
+                    return p
+
+                for i, y in enumerate((.35, .29, .23, .17, .11)):
+                    p = palm_at(.4, y, .18, .25)
+                    t = .05 * i
+                    lock.select([p], 1, t)
+                    gate.observe(np.array([0., y, .25]), p, None, i, t, np.zeros(3), fresh=i < 3)
+                owner_token = gate.palm.visual_track
+                lock.select([], 0, .25)
+                lock.select([], 0, .82)
+                t = 1.51 if case == 'too_late' else .88
+                for i, y in enumerate((.05, .11, .17, .23, .29, .35, .41)):
+                    depth = min(.5, .26 + .06 * i)
+                    p = palm_at(.75 if case == 'wrong_edge' else .4, y, .045 / depth, depth,
+                                side='Right' if case == 'wrong_side' else 'Left')
+                    p.texture = np.array([0., 1.]) if case == 'different_texture' else None
+                    palms = [p, hand(1, .78)] if case == 'two_hands' and i == 2 else [p]
+                    selected = lock.select(palms, len(palms), t + .05 * i)
+                    self.assertIsNot(p.visual_track, owner_token)
+                    if case != 'owner' and (case != 'two_hands' or i >= 2):
+                        self.assertIsNone(p.returned_from)
+                    if i >= 4:
+                        point = np.array([.18, y, .5])
+                        accepted = gate.observe(point, p if selected is not None else None, lock.other,
+                                                10 + i, t + .05 * i, np.zeros(3), fresh=True)
+                        self.assertEqual(accepted, case == 'owner' and i == 6)
+                self.assertEqual(gate.resumed, case == 'owner')
+
+    def test_radial_reacquisition_requires_corroborating_scale_and_measured_frames(self):
+        for case in ('owner', 'unchanged_span', 'new_track', 'centre_depth_conflict'):
+            with self.subTest(case=case):
+                gate = PalmContinuity()
+                anchor = hand(0, .30, z=.65)
+                anchor.visual_track = object()
+                gate.observe(np.array([0., 0., .65]), anchor, None, 1, 0., np.zeros(3), fresh=True)
+                for i in range(3):
+                    p = hand(0, .31, z=.62 if case == 'centre_depth_conflict' else .39)
+                    p.span = .12 if case == 'unchanged_span' else .20
+                    p.visual_track = object() if case == 'new_track' else anchor.visual_track
+                    accepted = gate.observe(np.array([.005, 0., .39]), p, None, i+2,
+                                            .4 + i*.04, np.zeros(3), fresh=True)
+                    self.assertEqual(accepted, case == 'owner' and i == 2)
+                self.assertEqual(gate.resumed, case == 'owner')
+
     def test_ekf_nearby_competing_palm_cannot_vote_for_a_return(self):
         gate = PalmContinuity()
         owner, other = hand(0, .40), hand(1, .50)
