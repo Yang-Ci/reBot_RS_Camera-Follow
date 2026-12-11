@@ -480,6 +480,22 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         speeds = [publish(.032 + .003 * i)['joint_speed'] for i in range(1, 32)]
         self.assertGreater(max(speeds), 0.)
 
+        last_command = self.robot.set_gripper_deg.call_count
+        palm = self.observation.measured_palm
+        with self.lock:
+            self.observation.ambiguous_palms = (palm, Palm(1, palm.xy.copy(), .1, 'Left', .35))
+        for _ in range(2):
+            ambiguous = publish(.125, frozen=True)
+            self.assertEqual(ambiguous['identity_decision'], 'ambiguous_owner')
+            self.assertEqual(ambiguous['joint_speed'], 0.)
+        with self.lock:
+            self.observation.ambiguous_palms = ()
+        for x in (.124, .123):
+            self.assertEqual(publish(x)['joint_speed'], 0.)
+        self.assertEqual(self.robot.set_gripper_deg.call_count, last_command)
+        self.assertEqual(publish(.122)['identity_decision'], 'confirmed_return')
+        self.assertEqual(self.robot.set_gripper_deg.call_count, last_command + 1)
+
     def test_startup_gesture_may_start_only_before_a_pause(self):
         self.refresh(); self.commands.put('gesture')
         self.wait_for(lambda: self.control.following)

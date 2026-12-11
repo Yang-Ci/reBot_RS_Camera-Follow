@@ -25,6 +25,7 @@ class HandFrame:
     identity_state: str = ''
     palm: object | None = None
     candidates: tuple = ()
+    ambiguous_palms: tuple = ()
 
     @property
     def target_wait(self):
@@ -190,4 +191,4 @@ class HandPipeline:
         return HandFrame(track, landmarks, detection_finished, (u, v) if u is not None else None, world,
                          self.detector.detected_count if identity else None, identity.state if identity else '',
                          identity.target if identity and landmarks is not None else None,
-                         identity.candidates if identity else ())
+                         identity.candidates if identity else (), identity.ambiguous_palms if identity else ())

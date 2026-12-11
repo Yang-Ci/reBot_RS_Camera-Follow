@@ -27,6 +27,9 @@ class PalmContinuity:
         self.stamp = self.sequence = None
         self.rejected = self.matches = 0
         self.holding = False
+        self.identity_conflict = False
+        self.conflicting_side = None
+        self.lookalikes = ()
         self.decision = "waiting"
         self.match_count = 0
         self.frame_stamp = None
@@ -78,6 +81,14 @@ class PalmContinuity:
                 self.rival_track = palm.visual_track
         owner_score = palm.texture_score(self.palm)
         rival_score = palm.texture_score(self.paired_other)
+        if self.lookalikes:
+            # Only use texture if it can distinguish the return from at least
+            # one of the two overlapping proposals. Edge/pair evidence below
+            # remains usable without image texture.
+            if any(p.texture is None for p in self.lookalikes):
+                rival_score = max(rival_score, owner_score)
+            else:
+                rival_score = max(rival_score, min(palm.texture_score(p) for p in self.lookalikes))
         size_ratio = palm.span * depth / (self.palm.span * self.reference[2])
         owner_match = (palm.matches_appearance(self.palm) and .75 <= size_ratio <= 1.33
                        and owner_score > rival_score + .15)
@@ -151,7 +162,8 @@ class PalmContinuity:
             if not continuing:
                 if self.return_track is not None:
                     self.matches = 0
-                self.return_origin = point.copy() if (moving_return or direction is not None) and not near else None
+                needs_travel = bool(self.lookalikes) or ((moving_return or direction is not None) and not near)
+                self.return_origin = point.copy() if needs_travel else None
                 self.return_direction = direction if direction is not None else offset
             self.return_track = token
             self.matches += 1
@@ -165,7 +177,29 @@ class PalmContinuity:
             # A hand can retrace the same path in either direction.
             moving_confirmed = (distance >= .015 and projection >=
                                 .65 * distance * max(np.linalg.norm(self.return_direction), 1e-6))
+        if self.lookalikes and self.return_origin is not None:
+            # A lookalike remaining stationary at the crossing cannot vote
+            # itself back in. Require motion on the independently matched path.
+            moving_confirmed &= np.linalg.norm(point - self.return_origin) >= .015
         return self.matches >= 3 and moving_confirmed
+
+    def _resolve_overlap(self, palm, point, stamp, offset, owner_match, competitor):
+        if palm is None or self.palm is None or competitor:
+            return False, True
+        if owner_match:
+            return True, False
+        if palm.texture is not None and self.palm.texture is not None and palm.texture_score(self.palm) < .35:
+            return False, True
+        size_ratio = point[2] * palm.span / (self.reference[2] * self.palm.span)
+        if (not palm.side or palm.inferred_side or palm.side != (self.palm.side or self.size_side)
+                or not .65 <= size_ratio <= 1.55):
+            return False, True
+        # Three measured owner-side frames can rejoin a turning hand without
+        # requiring it to travel along the frozen velocity vector.
+        gap = stamp - self.stamp
+        moving_owner = (not self.lookalikes and self.conflicting_side is not None and palm.side != self.conflicting_side
+                        and 0 < gap <= .55 and np.linalg.norm(offset) <= min(.18, .045 + .95 * gap))
+        return moving_owner, False
 
     def permits_pinch(self, palm, *, fresh, rejected):
         if palm is None or self.palm is None or self.holding or self.blocked:
@@ -175,9 +209,34 @@ class PalmContinuity:
         return (palm.visual_track is not None and palm.visual_track is self.palm.visual_track
                 and not (palm.side and self.palm.side and palm.side != self.palm.side))
 
-    def observe(self, point, palm, other, sequence, stamp, velocity, *, fresh, predicted=None):
+    def observe(self, point, palm, other, sequence, stamp, velocity, *, fresh, predicted=None, ambiguous_palms=()):
         """Return False for every control tick using a rejected or unconfirmed frame."""
         self.resumed = False
+        # RGB ambiguity also arrives on frames with no usable range (and hence
+        # no new measurement sequence). Stop both actuators on that very tick.
+        conflicting_track = False
+        if fresh and self.palm is not None and palm is not None:
+            broken_track = (palm.visual_track is not None and self.palm.visual_track is not None
+                            and palm.visual_track is not self.palm.visual_track)
+            opposite = (palm.side and self.palm.side and palm.side != self.palm.side
+                        and not palm.inferred_side and not self.palm.inferred_side)
+            if (broken_track and opposite and self.side_votes >= 3 and 0 < stamp - self.stamp <= .55
+                    and np.linalg.norm(palm.xy - self.palm.xy) <= .18):
+                conflicting_track = True
+                self.conflicting_side = palm.side
+        if ambiguous_palms or conflicting_track:
+            if len(ambiguous_palms) == 2:
+                a, b = ambiguous_palms
+                if a.side == b.side and not a.inferred_side and not b.inferred_side:
+                    self.lookalikes = ambiguous_palms
+                elif (self.palm is not None and self.side_votes >= 3 and a.side and b.side and a.side != b.side
+                      and not a.inferred_side and not b.inferred_side and self.palm.side in (a.side, b.side)):
+                    self.conflicting_side = b.side if self.palm.side == a.side else a.side
+            self.blocked = self.holding = self.identity_conflict = True
+            self.matches = self.match_count = self.identity_votes = 0
+            self.return_track = self.return_origin = None
+            self.decision = "ambiguous_owner"
+            return False
         if not fresh:
             self.decision = "no_fresh_depth"
             self.match_count = 0
@@ -227,6 +286,16 @@ class PalmContinuity:
                 owner_match, competitor = self._identify_return(
                     palm, point[2], competitor, enforce_side=self.holding or long_gap)
                 owner_match |= range_return and not competitor
+            if self.identity_conflict:
+                owner_match, competitor = self._resolve_overlap(palm, point, stamp, offset, owner_match, competitor)
+                if not competitor and palm is not None:
+                    # A hand can rotate through an overlap, then re-enter the
+                    # old palm-sized image region at the original range.
+                    near_anchor = (palm.side and palm.side == self.palm.side and not palm.inferred_side
+                                   and palm.depth > 0 and abs(palm.depth - point[2]) <= .035
+                                   and abs(offset[2]) <= .045 and np.linalg.norm(palm.xy - self.palm.xy)
+                                   <= min(.10, 1.25 * self.palm.span))
+                    visual_match = visual_match or near_anchor or self._range_return(palm, point[2])
             if self.holding or long_gap or (not (close or visual_match) or competitor):
                 if not self._confirm_return(point, palm, stamp, dt, offset, error, visual_match, competitor, owner_match):
                     self.match_count = max(self.matches, self.identity_votes)
@@ -243,7 +312,9 @@ class PalmContinuity:
                 self.resumed = self.holding or long_gap or range_return
         self.return_track = self.return_origin = None
         self.rejected = self.matches = self.identity_votes = 0
-        self.holding = False
+        self.holding = self.identity_conflict = False
+        self.conflicting_side = None
+        self.lookalikes = ()
         self.blocked = False
         if self.reference is not None and 0 < stamp - self.stamp <= .15:
             delta = point - self.reference

@@ -22,6 +22,7 @@ class TargetObservation:
     visible: bool = False
     bridged: bool = False
 
+    ambiguous_palms: tuple = ()
     guard_pinch: bool = False
     pinch_sequence: int = 0
     pinch_sample: tuple | None = None
@@ -50,8 +51,9 @@ class TargetObservation:
             'depth_source': track.get('depth_source', '') if track else '',
         }
 
-    def publish(self, track, *, observed_at, arrived_at, published_at, hardware_time):
+    def publish(self, track, *, observed_at, arrived_at, published_at, hardware_time, ambiguous_palms=()):
         """Publish a valid target or mark it missing; the caller holds the lock."""
+        self.ambiguous_palms = ambiguous_palms
         self.bridged = track is not None and bool(track.get('bridged', False))
         if track is not None and track['lost'] == 0 and track['z3d'] > 0:
             self.measured_palm = track.get('measured_palm')

@@ -159,6 +159,15 @@ class PalmIdentity:
         self.rival_token = None
         self.border_return = None
 
+    @property
+    def ambiguous_palms(self):
+        if len(self.candidates) != 2:
+            return ()
+        first, second = self.candidates
+        overlap = np.linalg.norm(first.xy - second.xy) <= .65 * min(first.span, second.span)
+        separate_depth = min(first.depth, second.depth) > 0 and abs(first.depth - second.depth) > .10
+        return self.candidates if self.state == 'ambiguous' or (overlap and not separate_depth) else ()
+
     @staticmethod
     def match_score(palm, anchor, dt, velocity=0.):
         predicted = anchor.xy + velocity * min(dt, .08)

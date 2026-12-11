@@ -173,7 +173,7 @@ def run_vision(context: VisionContext):
                 context.observation.publish(track, observed_at=frame_obs_time,
                                     arrived_at=frame_arrival_time,
                                     published_at=target_publish_time,
-                                    hardware_time=frame_hw_time)
+                                    hardware_time=frame_hw_time, ambiguous_palms=hand_frame.ambiguous_palms)
                 if context.observation.guard_pinch:
                     context.observation.publish_pinch(pinch_sample if context.run_control.following else None)
                 if record_status:

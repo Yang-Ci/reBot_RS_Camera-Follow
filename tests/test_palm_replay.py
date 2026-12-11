@@ -50,7 +50,7 @@ def replay(rows, *, distractor=None):
         velocity = ekf.velocity()
         predicted = ekf.position() + velocity * np.clip(dt, 0., .08) if ekf.initialized else None
         ok = guard.observe(point, palm, identity.other, frame, now, velocity,
-                           fresh=point is not None, predicted=predicted)
+                           fresh=point is not None, predicted=predicted, ambiguous_palms=identity.ambiguous_palms)
         if guard.holding:
             holds.add(frame)
         if point is not None and ok:
@@ -64,6 +64,13 @@ def replay(rows, *, distractor=None):
 
 
 class ArchivedPalmTests(unittest.TestCase):
+    def test_011807_close_hands_hold_until_third_owner_sample(self):
+        accepted, holds, releases = replay(recording('011807-crossing'))
+        self.assertIn(199, accepted)
+        self.assertEqual(holds, set(range(200, 204)))
+        self.assertEqual(releases, [204])
+        self.assertTrue(set(range(204, 211)) <= accepted)
+
     def test_044311_hold_and_controlled_return(self):
         rows = recording('044311')
         accepted, holds, _ = replay(rows)
@@ -82,7 +89,7 @@ class ArchivedPalmTests(unittest.TestCase):
         rows = recording('044848')
         accepted, holds, releases = replay(rows)
         self.assertEqual(releases, [1676, 1710])
-        self.assertFalse(holds)
+        self.assertEqual(holds, set(range(1665, 1676)))
         self.assertIn(1820, accepted)
         for substitute in ('opposite', 'texture'):
             with self.subTest(substitute=substitute):

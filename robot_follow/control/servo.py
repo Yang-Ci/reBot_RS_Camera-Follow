@@ -232,6 +232,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             observed_target = target_cam
             pinch_sequence = context.observation.pinch_sequence
             pinch_sample = context.observation.pinch_sample
+            ambiguous_palms = context.observation.ambiguous_palms
             measured_point = context.observation.measured_point
             measured_palm = context.observation.measured_palm
             other_palm = context.observation.other_palm
@@ -302,7 +303,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 fresh = visible and raw is not None and not (bridged or frozen_meas or waiting_for_feedback)
                 rejected = not continuity.observe(
                     raw, measured_palm, other_palm, obs_seq, obs_time, velocity,
-                    predicted=predicted, fresh=fresh)
+                    predicted=predicted, fresh=fresh, ambiguous_palms=ambiguous_palms)
                 if continuity.resumed:
                     context.servo_state.reset()
                     context.kf.reset()
@@ -315,7 +316,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     depth_recovery.release_time = t0
                     target_cam = raw.copy()
                 if rejected:
-                    target_cam = continuity.reference.copy()
+                    target_cam = continuity.reference.copy() if continuity.reference is not None else None
             else:
                 continuity.reset()
             with context.lock:
@@ -912,7 +913,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.control_status["joint_speed"] = float(np.linalg.norm(joint_vel))
                     _status = "贴墙滑动中" if wall_touch else ""
                     if identity_hold:
-                        _status = "EKF 连续跳变，保持中，等待原手"
+                        _status = ("手掌身份不确定，保持中，等待原手" if continuity.identity_conflict else
+                                   "EKF 连续跳变，保持中，等待原手")
                     elif depth_recovery.holding:
                         if context.allow_new_palm_position:
                             _status = "深度暂不可用，等待下一帧实测掌心"

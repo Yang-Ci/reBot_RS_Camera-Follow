@@ -124,6 +124,22 @@ class PalmIdentityTests(unittest.TestCase):
         for i in range(12, 15):
             self.assertEqual(measured(i, owner, .002), i == 14)
 
+    def test_unresolved_pair_stops_even_without_depth_and_cannot_vote_itself_back(self):
+        gate = PalmContinuity()
+        owner, other = hand(0, .40), hand(1, .41)
+        owner.visual_track, other.visual_track = object(), object()
+        owner.texture = other.texture = np.array([1., 0.])
+        point, velocity = np.array([0., 0., .4]), np.zeros(3)
+        for i in range(5):
+            gate.observe(point, owner, None, i, .04*i, velocity, fresh=True)
+        pair = (owner, other)
+        self.assertFalse(gate.observe(None, None, None, 4, .20, velocity, fresh=False, ambiguous_palms=pair))
+        self.assertTrue(gate.holding)
+        for i in range(6, 16):
+            self.assertFalse(gate.observe(point, other, None, i, .04*i, velocity, fresh=True))
+            self.assertFalse(gate.permits_pinch(other, fresh=True, rejected=True))
+            self.assertIs(gate.palm, owner)
+
     def test_long_occlusion_rejects_rival_and_recovers_a_displaced_stationary_owner(self):
         lock, gate = PalmIdentity(), PalmContinuity()
         seq = 0
