@@ -205,7 +205,7 @@ class RobotProcessTests(unittest.TestCase):
         args = self.robot.process.args
         self.assertEqual(args[args.index('--fps') + 1], '60')
         self.assertEqual([args[args.index(k)+1] for k in ('--gain', '--gain-x', '--max-vel')],
-                         ['2.3', '2.3', '0.4'])
+                         ['2.1', '2.1', '0.4'])
         self.assertEqual(self.robot.status()['camera_fps'], 60)
         self.assertEqual(args[args.index('--camera') + 1], 'gemini305')
         self.assertEqual(self.robot.process.kwargs['env']['REBOT_CAMERA_SERIAL'], '305')

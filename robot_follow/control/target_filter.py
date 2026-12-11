@@ -106,6 +106,16 @@ class KalmanTarget3D:
 class BearingDepthEKF(KalmanTarget3D):
     """Use normalized image coordinates and axial depth to correct the 3D CV state."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lateral_innovation = np.zeros(2)
+        self.lateral_quiet = True
+
+    def reset(self):
+        super().reset()
+        self.lateral_innovation.fill(0.)
+        self.lateral_quiet = True
+
     def update(self, meas, dt):
         point = np.asarray(meas, dtype=float)
         if point.shape != (3,) or not np.isfinite(point).all() or point[2] <= 0.:
@@ -113,7 +123,36 @@ class BearingDepthEKF(KalmanTarget3D):
         if not self.initialized:
             super().update(point, 0.)
             return
-        self.predict(dt)
+        # Damp lateral velocity at rest. A sustained lateral innovation switches
+        # back to the constant-velocity model so a moving hand can accelerate.
+        z_safe = max(.05, self.x[2])
+        ray = self.x[:2] / z_safe
+        lateral_error = point[:2] - ray * point[2]
+        self.lateral_innovation += -np.expm1(-dt / .05) * (lateral_error - self.lateral_innovation)
+        self.lateral_quiet = (np.linalg.norm(self.lateral_innovation) < max(.0024, .0065 * point[2])
+                              and np.linalg.norm(self.x[3:5] - ray * self.x[5]) < .055)
+        if self.lateral_quiet and dt > 0:
+            transition, noise = self._FQ(dt)
+            tau = .030
+            decay = np.exp(-dt / tau)
+            # Integrate white acceleration through the damped velocity model.
+            travel = tau * (-np.expm1(-dt / tau))
+            velocity_noise = -.5 * tau * np.expm1(-2. * dt / tau)
+            for axis in (0, 1):
+                transition[axis, axis + 3] = travel
+                vel = axis + 3
+                transition[vel, vel] = decay
+                # Radial motion along a fixed ray still has nonzero X/Y velocity.
+                transition[axis, 5] = ray[axis] * (dt - travel)
+                transition[vel, 5] = ray[axis] * (1. - decay)
+                q = noise[vel, vel] / dt
+                noise[axis, axis] = q * tau**2 * (dt - 2. * travel + velocity_noise)
+                noise[axis, vel] = noise[vel, axis] = .5 * q * travel**2
+                noise[vel, vel] = q * velocity_noise
+            self.x = transition @ self.x
+            self.P = transition @ self.P @ transition.T + noise
+        else:
+            self.predict(dt)
         x, y, z = self.x[:3]
         if z <= .05:
             # The projection is singular at the optical center. Reacquire in 3D.

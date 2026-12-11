@@ -6,6 +6,8 @@ lock as the servo state. Times use the monotonic clock, in seconds.
 
 from dataclasses import dataclass, field
 
+from robot_follow.perception.palm_identity import Palm
+
 
 @dataclass
 class TargetObservation:
@@ -19,6 +21,12 @@ class TargetObservation:
     hardware_time: bool = False
     visible: bool = False
     bridged: bool = False
+
+    recovery_palm: Palm | None = None
+    recovery_rival: object | None = None
+    measured_palm: Palm | None = None
+    other_palm: Palm | None = None
+    measured_point: tuple | None = None
 
     frame_id: int = 0
     frame_fields: dict = field(default_factory=dict)
@@ -38,6 +46,9 @@ class TargetObservation:
         """Publish a valid target or mark it missing; the caller holds the lock."""
         self.bridged = track is not None and bool(track.get('bridged', False))
         if track is not None and track['lost'] == 0 and track['z3d'] > 0:
+            self.measured_palm = track.get('measured_palm')
+            self.other_palm = track.get('other_palm')
+            self.measured_point = track.get('measured_point')
             self.position_cam = [track['x3d'], track['y3d'], track['z3d']]
             self.frozen = bool(track.get('z3d_frozen', False))
             self.sequence += 1

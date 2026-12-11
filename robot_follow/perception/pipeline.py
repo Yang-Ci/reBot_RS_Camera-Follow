@@ -111,7 +111,7 @@ class HandPipeline:
             self.detector.identity = PalmIdentity()
         self.tracker = self.tracker_factory()
 
-    def process(self, color_image, depth_raw, depth_scale, now: float | None = None) -> HandFrame:
+    def process(self, color_image, depth_raw, depth_scale, now: float | None = None, *, recovery_palm=None, recovery_rival=None) -> HandFrame:
         detection_image = cv2.medianBlur(color_image, 9) if self.infrared else color_image
         if self.mask_rgb_gripper:
             h, w = color_image.shape[:2]
@@ -120,6 +120,8 @@ class HandPipeline:
             detection_image = self.gripper_mask.apply_rgb(detection_image)
         identity = getattr(self.detector, 'identity', None)
         if isinstance(identity, PalmIdentity):
+            identity.recovery_palm = recovery_palm
+            identity.recovery_rival = recovery_rival
             previous = identity.target
             u, v, landmarks = self.detector.detect(detection_image, depth=depth_raw, scale=depth_scale, now=now)
             if identity.reacquired or (previous is not None and identity.target is None):
@@ -175,6 +177,11 @@ class HandPipeline:
                     depth_m, palm_supported = supported, True
         self.depth_gate.update(track, depth_m, self.project, now, palm_supported=palm_supported)
         if track is not None:
+            if identity is not None:
+                measured = landmarks is not None and not track.get('z3d_frozen') and depth_m > 0
+                track['measured_palm'] = identity.target if measured else None
+                track['other_palm'] = identity.other if measured else None
+                track['measured_point'] = self.project(u, v, depth_m) if measured else None
             track['depth_center_m'] = center_depth
             track['depth_source'] = 'palm_interior' if palm_supported else 'center' if center_depth > 0 else ''
         world = getattr(self.detector, 'world_landmarks', None) if landmarks is not None else None

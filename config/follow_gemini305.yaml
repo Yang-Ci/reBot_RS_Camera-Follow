@@ -1,6 +1,6 @@
 follow:
-  gain: 2.3
-  gain_x: 2.3
+  gain: 2.1
+  gain_x: 2.1
   max_vel: 0.40
   hybrid_max_frames: 30  # 0.5 s at the maximum 60 FPS
   position_deadband: 0.03

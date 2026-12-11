@@ -105,7 +105,7 @@ class PalmDetector:
         self.detected_count = len(result.hand_landmarks)
         index = 0 if self.detected_count else None
         if self.identity is not None:
-            palms = candidates(result, color_bgr.shape[:2], depth, scale)
+            palms = candidates(result, color_bgr.shape[:2], depth, scale, image=color_bgr)
             index = self.identity.select(palms, self.detected_count,
                                          time.monotonic() if now is None else now)
         if index is None:

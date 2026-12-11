@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import numpy as np
 
 from robot_follow.perception.palm_identity import Palm, PalmIdentity
+from robot_follow.control.palm_continuity import PalmContinuity
 from robot_follow.perception.pipeline import HandPipeline
 
 
@@ -36,6 +37,104 @@ class PalmIdentityTests(unittest.TestCase):
             self.assertIsNone(lock.select([], 0, 1.3+.02*i))
         for i in range(3):
             self.assertEqual(lock.select([hand(0, .74)], 1, 2.+.02*i), 0)
+
+    def test_ekf_keeps_the_visual_path_across_a_short_depth_gap(self):
+        lock, gate = PalmIdentity(), PalmContinuity()
+        velocity = np.zeros(3)
+        for i in range(9):
+            t = 1. + .03*i
+            x = .35 + .025*i
+            palm = hand(0, x)
+            self.assertEqual(lock.select([palm], 1, t), 0)
+            point = np.array([x - .35, 0., .4])
+            if i == 0:
+                first_track = palm.visual_track
+            self.assertIs(palm.visual_track, first_track)
+            if i in (0, 8):
+                self.assertTrue(gate.observe(point, palm, None, i, t, velocity, fresh=True))
+            else:
+                gate.observe(None, None, None, i, t, velocity, fresh=False)
+        np.testing.assert_allclose(gate.reference, point)
+
+    def test_ekf_nearby_competing_palm_cannot_vote_for_a_return(self):
+        gate = PalmContinuity()
+        owner, other = hand(0, .40), hand(1, .50)
+        v = np.zeros(3)
+        def measured(seq, palm, x):
+            competitor = other if palm is owner else None
+            return gate.observe(np.array([x, 0., .35]), palm, competitor, seq, seq*.03, v, fresh=True)
+        self.assertTrue(measured(0, owner, 0.))
+        for i in range(1, 12):
+            for _ in range(2):
+                self.assertFalse(measured(i, other, .045))
+                self.assertEqual(gate.holding, i >= 6)
+        for i in range(12, 15):
+            self.assertEqual(measured(i, owner, .002), i == 14)
+
+    def test_long_occlusion_rejects_rival_and_recovers_a_displaced_stationary_owner(self):
+        lock, gate = PalmIdentity(), PalmContinuity()
+        seq = 0
+
+        def measure(x, side, span, fresh=True):
+            nonlocal seq
+            seq += 1
+            t = seq * .04
+            palm = hand(0, x, side)
+            palm.span = span
+            lock.select([palm], 1, t)
+            return gate.observe(np.array([x - .5, 0., .4]), palm, None, seq, t,
+                                np.zeros(3), fresh=fresh)
+
+        for _ in range(12):
+            self.assertTrue(measure(.22, 'Left', .13))
+        for _ in range(8):
+            self.assertTrue(measure(.22, 'Left', .08))
+        for i in range(150):
+            self.assertFalse(measure(.80 - i * .001, 'Right', .12))
+            self.assertEqual(gate.holding, i >= 5)
+        # A brief wrong-side excursion and an optical-flow frame cannot release it.
+        self.assertFalse(measure(.42, 'Left', .13))
+        self.assertFalse(measure(.42, 'Left', .13, fresh=False))
+        for i in range(3):
+            self.assertEqual(measure(.42, 'Left', .13), i == 2)
+        self.assertTrue(gate.resumed)
+        self.assertFalse(gate.holding)
+
+    def test_solo_texture_return_requires_three_distinct_matches(self):
+        gate = PalmContinuity()
+        old, new = hand(0, .30), hand(0, .70)
+        old.texture = np.array([1., 0.])
+        new.texture = old.texture.copy()
+        old.visual_track, new.visual_track = object(), object()
+
+        def update(seq, palm):
+            return gate.observe(np.array([palm.xy[0] - .5, 0., .4]), palm, None,
+                                seq, seq * .04, np.zeros(3), fresh=True)
+
+        self.assertTrue(update(1, old))
+        self.assertFalse(update(101, new))
+        self.assertFalse(update(101, new))
+        new.texture = np.array([0., 1.])
+        self.assertFalse(update(102, new))
+        new.texture = old.texture.copy()
+        for i in range(103, 106):
+            self.assertEqual(update(i, new), i == 105)
+        self.assertTrue(gate.resumed)
+
+    def test_identical_looking_pair_requires_separate_continuous_rival(self):
+        lock = self.acquired()
+        rival, anchor = lock.target, hand(0, .70)
+        lock.recovery_palm, lock.recovery_rival = anchor, rival.visual_track
+        for i in range(3):
+            frame = [hand(0, .40), hand(1, .68)]
+            self.assertEqual(lock.select(frame, 2, .06 + i * .02), 1)
+            self.assertIs(frame[1].excluded_track, rival.visual_track)
+        frame = [hand(0, .40), hand(1, .41)]
+        lock.select(frame, 2, .12)
+        self.assertTrue(all(p.excluded_track is None for p in frame))
+        frame = [hand(0, .40), hand(1, .68)]
+        lock.select(frame, 2, 3.)
+        self.assertTrue(all(p.excluded_track is None for p in frame))
 
     def test_ambiguous_crossing_depth_and_handedness(self):
         lock = self.acquired()

@@ -58,6 +58,27 @@ class ServoComponentsTests(unittest.TestCase):
         kf.update([.1, 0., .5], .02)
         np.testing.assert_array_equal(kf.x, [.1, 0., .5, 0., 0., 0.])
 
+    def test_ekf_lateral_rest_jitter_and_motion_onset(self):
+        for depth in (.35, .65):
+            for seed in (304, 1, 11, 22):
+                with self.subTest(depth=depth, seed=seed):
+                    cfg = FollowConfiguration()
+                    cfg.apply_follow_cfg(cfg.load_follow_cfg(ROOT / 'config/follow.yaml'))
+                    ekf = ServoComponents.from_configuration(cfg, bearing_depth=True).target_filter
+                    rng = np.random.default_rng(seed)
+                    t = np.arange(0., 2., .02)
+                    xy, vx = [], []
+                    for stamp in t:
+                        point = np.array([.12 * depth + max(0., stamp - 1.6) * .1, .04, depth])
+                        sigma = .0025 * depth / .35
+                        ekf.update(point + rng.normal(size=3) * [sigma, sigma, .004], .02)
+                        xy.append(ekf.position()[:2])
+                        vx.append(ekf.velocity()[0])
+                    rest = np.asarray(xy)[(t > .4) & (t < 1.6)]
+                    self.assertLessEqual(rest.std(axis=0).max(), .0015)
+                    onset = t[(t >= 1.6) & (np.asarray(vx) > .05)][0] - 1.6
+                    self.assertLessEqual(onset, .23)
+
     def test_components_capture_config_and_keep_independent_state(self):
         config = FollowConfiguration()
         config.apply_follow_cfg(config.load_follow_cfg(ROOT / 'config/follow.yaml'))

@@ -145,7 +145,11 @@ def run_vision(context: VisionContext):
                 fps = 0.2 * (1.0 / (t_now - t_prev_frame)) + 0.8 * fps
             t_prev_frame = t_now
 
-            hand_frame = context.hand_pipeline.process(color_image, depth_raw, depth_scale)
+            with context.lock:
+                recovery_palm = context.observation.recovery_palm if context.run_control.following else None
+                recovery_rival = context.observation.recovery_rival
+            hand_frame = context.hand_pipeline.process(color_image, depth_raw, depth_scale,
+                                                       recovery_palm=recovery_palm, recovery_rival=recovery_rival)
             track, landmarks = hand_frame.track, hand_frame.landmarks
             summary = depth_diagnostics.record(track, time.monotonic(), target_wait=hand_frame.target_wait)
             if summary:

@@ -1,6 +1,7 @@
 """Associate Gemini 305 hand detections with one control target across frames."""
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 
 
@@ -11,9 +12,49 @@ class Palm:
     span: float
     side: str
     depth: float
+    visual_track: object | None = None
+    texture: np.ndarray | None = None
+    inferred_side: bool = False
+    excluded_track: object | None = None
+
+    def texture_score(self, anchor):
+        if self.texture is None or anchor is None or anchor.texture is None:
+            return -1.
+        return float(np.dot(self.texture, anchor.texture))
+
+    def matches_appearance(self, anchor):
+        if (anchor is None or not self.side or self.inferred_side or anchor.inferred_side
+                or self.side != anchor.side or self.texture_score(anchor) < .80):
+            return False
+        if self.depth > 0 and anchor.depth > 0:
+            ratio = self.span * self.depth / (anchor.span * anchor.depth)
+            return .75 <= ratio <= 1.33
+        return True
 
 
-def candidates(result, shape, depth, scale):
+# Sample only the interior between the wrist and the two outside knuckles.
+# Landmark-relative coordinates follow translation, scale and in-plane rotation.
+_across = np.linspace(.15, .85, 16, dtype=np.float32)[None, :, None]
+_along = np.linspace(.28, .84, 16, dtype=np.float32)[:, None, None]
+
+
+def palm_texture(image, coords, width):
+    wrist, index, _, pinky = (coords * width).astype(np.float32)
+    if abs(float(np.linalg.det(np.stack((index - wrist, pinky - wrist))))) < 120:
+        return None
+    grid = wrist + _along * (index + _across * (pinky - index) - wrist)
+    h, w = image.shape[:2]
+    if (grid.min() < 0 or grid[..., 0].max() >= w - 1 or grid[..., 1].max() >= h - 1):
+        return None
+    patch = cv2.remap(image, grid, None, cv2.INTER_LINEAR)
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    detail = (gray - cv2.GaussianBlur(gray, (0, 0), 2)).ravel()
+    detail -= detail.mean()
+    norm = np.linalg.norm(detail)
+    return detail / norm if norm >= 2. * np.sqrt(detail.size) else None
+
+
+def candidates(result, shape, depth, scale, *, image=None):
     height, width = shape
     aligned = depth is not None and depth.shape == shape
     palms = []
@@ -34,7 +75,8 @@ def candidates(result, shape, depth, scale):
             valid = patch[patch > 0] * scale
             if len(valid) >= 8 and np.ptp(np.percentile(valid, [20, 80])) < .045:
                 z = float(np.median(valid))
-        palms.append(Palm(i, xy, max(.025, span), side, z))
+        palms.append(Palm(i, xy, max(.025, span), side, z,
+                          texture=palm_texture(image, coords, width) if image is not None else None))
     return palms
 
 
@@ -52,9 +94,14 @@ class PalmIdentity:
         self.state = 'waiting'
         self.allow_bridge = False
         self.reacquired = False
+        self.recovery_palm = None
+        self.recovery_rival = None
+        self.rival = None
+        self.rival_seen = 0.
+        self.rival_token = None
 
     @staticmethod
-    def _score(palm, anchor, dt, velocity=0.):
+    def match_score(palm, anchor, dt, velocity=0.):
         predicted = anchor.xy + velocity * min(dt, .08)
         distance = np.linalg.norm(palm.xy - predicted)
         radius = np.clip(.85 * anchor.span + min(dt, .15) * .35, .055, .18)
@@ -69,12 +116,41 @@ class PalmIdentity:
 
     def _track_other(self, palm):
         other = self.other
-        if other is None or not np.isfinite(self._score(palm, other, .15)):
+        if other is None or not np.isfinite(self.match_score(palm, other, .15)):
             return False
         if np.linalg.norm(palm.xy - other.xy) + .02 >= np.linalg.norm(palm.xy - self.target.xy):
             return False
         self.other = palm
         return True
+
+    def _return_beside_rival(self, palms, now):
+        # Follow the already identified distractor independently. Two similar
+        # palms can be separated when that track remains visible and unambiguous.
+        token = self.recovery_rival
+        if token is None or self.recovery_palm is None:
+            self.rival = self.rival_token = None
+            return None
+        if self.target is not None and self.target.visual_track is token:
+            self.rival, self.rival_seen, self.rival_token = self.target, self.seen, token
+        dt = now - self.rival_seen
+        if self.rival is None or self.rival_token is not token or not 0 < dt <= .15:
+            return None
+        nearby = [p for p in palms if self.match_score(p, self.rival, dt) <= .85]
+        if len(nearby) != 1:
+            self.rival = None
+            return None
+        self.rival, self.rival_seen = nearby[0], now
+        if len(palms) != 2:
+            return None
+        owner = next(p for p in palms if p is not self.rival)
+        anchor = self.recovery_palm
+        separated = np.linalg.norm(owner.xy - self.rival.xy) > max(.18, .65 * (owner.span + self.rival.span))
+        if (separated and anchor.side and owner.side == anchor.side and not anchor.inferred_side
+                and owner.depth > 0 and anchor.depth > 0
+                and .75 <= owner.span * owner.depth / (anchor.span * anchor.depth) <= 1.33):
+            owner.excluded_track = token
+            return owner
+        return None
 
     def select(self, palms, detected, now):
         self.reacquired = False
@@ -107,7 +183,16 @@ class PalmIdentity:
             self.state = 'no_valid_palm'
             return None
         dt = now - self.seen
-        if solo:
+        paired = self._return_beside_rival(palms, now)
+        matches = ([p for p in palms if p.matches_appearance(self.recovery_palm)]
+                   if not solo and self.recovery_palm is not None else [])
+        if paired is not None or (len(matches) == 1 and all(
+                p is matches[0] or p.texture_score(self.recovery_palm) + .15
+                < matches[0].texture_score(self.recovery_palm) for p in palms)):
+            palm = paired if paired is not None else matches[0]
+            self.reacquired = (self.target is None or dt > .30 or not np.isfinite(
+                self.match_score(palm, self.target, dt, self.velocity)))
+        elif solo:
             palm = palms[0]
             if self.target is not None:
                 competing = self._track_other(palm)
@@ -124,7 +209,7 @@ class PalmIdentity:
                 self.state = 'waiting_single'
                 return None
             velocity = self.velocity if dt <= .55 else 0.
-            scores = sorted(((self._score(p, self.target, dt, velocity), p) for p in palms),
+            scores = sorted(((self.match_score(p, self.target, dt, velocity), p) for p in palms),
                             key=lambda item: item[0])
             if not scores or not np.isfinite(scores[0][0]):
                 self.state = 'waiting_target'
@@ -143,17 +228,32 @@ class PalmIdentity:
             if dt > .55:
                 # Both old tracks must match separate current palms after a gap.
                 if self.other is None or not any(p.index != palm.index and
-                        np.isfinite(self._score(p, self.other, dt)) for p in palms):
+                        np.isfinite(self.match_score(p, self.other, dt)) for p in palms):
                     self.state = 'waiting_target'
                     return None
                 self.reacquired = True
 
+        # Keep this token through depth dropouts while consecutive RGB matches
+        # still support the same palm. A fresh acquisition gets its own token.
+        continuous = False
+        if self.target is not None and not self.reacquired and 0. < dt <= .30:
+            continuous = np.isfinite(self.match_score(palm, self.target, dt, self.velocity))
+            if solo and not continuous and self.other is None and dt <= .15:
+                # One side-label flip is common during rotation. Corroborate it
+                # with the measured trajectory, range and apparent palm size.
+                step = np.linalg.norm(palm.xy - self.target.xy)
+                span_ratio = palm.span / self.target.span
+                continuous = (step <= min(.12, .035 + 1.0 * dt) and .65 <= span_ratio <= 1.55
+                              and palm.depth > 0 and self.target.depth > 0
+                              and abs(palm.depth - self.target.depth) < .055)
+        palm.visual_track = self.target.visual_track if continuous else object()
         if self.target is not None and not self.reacquired and .001 <= dt <= .15:
             self.velocity = .5 * self.velocity + .5 * np.clip((palm.xy-self.target.xy)/dt, -1.5, 1.5)
         else:
             self.velocity.fill(0.)
         if not self.reacquired and self.target is not None and not palm.side:
             palm.side = self.target.side
+            palm.inferred_side = True
         if detected > 1:
             self.other = next((p for p in palms if p.index != palm.index), None)
         elif now - self.crowded_at > .55:

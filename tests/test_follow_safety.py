@@ -6,6 +6,7 @@ import time
 import types
 import unittest
 from unittest import mock
+from pathlib import Path
 
 import numpy as np
 
@@ -17,6 +18,7 @@ from robot_follow.control.servo import ServoContext, ServoSettings, run_servo_lo
 from robot_follow.control.table_safety import feedback_error, limit_downward_velocity
 from robot_follow.perception.start_gesture import OpenPalmStartGate, is_open_palm
 from robot_follow.runtime.control import RunControl
+from robot_follow.perception.palm_identity import Palm
 from robot_follow.runtime.observation import TargetObservation
 from robot_follow.runtime.telemetry import PhaseTelemetry
 
@@ -396,6 +398,64 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
             self.refresh()
             self.wait_for(lambda: self.context.servo_state.kf_last_seq == self.observation.sequence)
         self.assertAlmostEqual(self.context.kf.position()[0], .41)
+
+    def test_ekf_holds_on_sixth_distractor_and_waits_for_three_owner_frames(self):
+        # Use the production EKF worker with a same-side distractor at a different depth.
+        self.stop.set()
+        self.thread.join(2)
+        self.stop.clear()
+        cfg = FollowConfiguration()
+        cfg.apply_follow_cfg(cfg.load_follow_cfg(Path(__file__).resolve().parents[1] / 'config/follow.yaml'))
+        parts = ServoComponents.from_configuration(cfg, bearing_depth=True)
+        self.context.kf, self.context.fast_start = parts.target_filter, parts.fast_start
+        self.context.stabilize_palm = True
+        self.context.allow_new_palm_position = True
+        self.context.stationary_joint_hold = False
+        rows = []
+        self.context.diag_recorder = types.SimpleNamespace(log=rows.append)
+        self.thread = threading.Thread(target=run_servo_loop,
+                                       args=(self.context, ServoSettings.from_configuration(cfg)))
+        self.thread.start()
+        self.commands.put(True)
+
+        def publish(x, depth=.35, *, bridged=False, frozen=False):
+            with self.lock:
+                self.observation.position_cam = [x, 0., depth]
+                self.observation.measured_palm = Palm(0, np.array([.5 + x, .3]), .1, 'Right', depth)
+                self.observation.bridged = bridged
+                self.observation.frozen = frozen
+                self.observation.observed_at = time.monotonic()
+                self.observation.sequence += 1
+                seq = self.observation.sequence
+            self.wait_for(lambda: sum(r['seq'] == seq for r in rows) >= 2)
+            return rows[-1]
+
+        owner = publish(.03)
+        self.assertTrue(owner['following'])
+        # A short burst must recover immediately on the next good measurement.
+        for _ in range(5):
+            self.assertNotIn('等待原手', publish(-.17, .42)['error'])
+        self.assertNotIn('等待原手', publish(.03)['error'])
+        for count in range(1, 10):
+            row = publish(-.17, .42)
+            self.assertAlmostEqual(row['target_x'], .03)
+            self.assertEqual('等待原手' in row['error'], count >= 6)
+            if count >= 6:
+                self.assertEqual(row['joint_speed'], 0.)
+                self.assertEqual(row['stationary_joint_hold'], 1)
+        for x, depth, bridged, frozen in [
+            (.03, .44, False, False), (.03, .35, True, False),
+            (.03, .35, False, False), (.03, .35, False, True),
+            (.03, .35, False, False), (.031, .35, False, False),
+        ]:
+            row = publish(x, depth, bridged=bridged, frozen=frozen)
+            self.assertIn('等待原手', row['error'])
+            self.assertEqual(row['joint_speed'], 0.)
+        self.assertNotIn('等待原手', publish(.032)['error'])
+        self.assertTrue(self.control.following)
+        self.assertAlmostEqual(self.context.kf.position()[0], .032)
+        speeds = [publish(.032 + .003 * i)['joint_speed'] for i in range(1, 32)]
+        self.assertGreater(max(speeds), 0.)
 
     def test_startup_gesture_may_start_only_before_a_pause(self):
         self.refresh(); self.commands.put('gesture')
