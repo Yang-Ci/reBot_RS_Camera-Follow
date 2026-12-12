@@ -12,10 +12,13 @@ class PalmContinuity:
     def __init__(self):
         self.history = deque(maxlen=24)
         self.recent_sizes = deque(maxlen=48)
+        self.solo_samples = deque(maxlen=3)
         self.reset()
 
     def reset(self):
         self.history.clear()
+        self.solo_samples.clear()
+        self.image_velocity = self.last_image_step = None
         self.recent_sizes.clear()
         self.initial_sizes = []
         self.size_side = None
@@ -37,6 +40,68 @@ class PalmContinuity:
         self.identity_track = None
         self.identity_votes = 0
         self.return_track = self.return_origin = self.return_direction = None
+
+    def expire_blocked(self, now, timeout):
+        # Count elapsed time since an accepted measurement even when intermittent
+        # flow/depth gaps keep breaking the consecutive rejection counter.
+        if self.blocked and self.stamp is not None and now - self.stamp >= timeout:
+            self.holding = True
+
+    def _solo_return(self, palm, point, stamp, same_track):
+        """Confirm a range change or a fast sweep without admitting a stationary substitute."""
+        anchor = self.palm
+        gap = stamp - self.stamp
+        if (anchor is None or palm is None or not anchor.uncontested or not palm.uncontested
+                or self.side_votes < 3 or not palm.side or palm.side != anchor.side
+                or palm.inferred_side or anchor.inferred_side or palm.visual_track is None
+                or not 0 < gap <= .75 or min(anchor.depth, palm.depth) <= 0
+                or abs(palm.depth - point[2]) > .025 or abs(anchor.depth - self.reference[2]) > .025
+                or (anchor.texture is not None and palm.texture is not None
+                    and palm.texture_score(anchor) < .35)):
+            self.solo_samples.clear()
+            return False
+
+        dz = point[2] - self.reference[2]
+        delta = palm.xy - anchor.xy
+        size_ratio = palm.span * point[2] / (anchor.span * self.reference[2])
+        # The ordinary visual match covers <=6 cm and _range_return covers
+        # >=10 cm. In between, require actual inverse change in the RGB span.
+        if same_track:
+            expected = self.reference[2] / point[2] - 1.
+            measured = palm.span / anchor.span - 1.
+            valid = (.06 < abs(dz) < .10 and abs(palm.depth - anchor.depth - dz) <= .02
+                     and .91 <= size_ratio <= 1.09 and .5 <= measured / expected <= 1.5
+                     and np.linalg.norm(delta) <= .10)
+        else:
+            valid = (self.image_velocity is not None and abs(dz) <= .06
+                     and .85 <= size_ratio <= 1.15 and gap <= .40)
+        samples = self.solo_samples
+        if not valid:
+            samples.clear()
+            return False
+        if samples:
+            previous, last, last_time = samples[-1]
+            if (palm.visual_track is not previous.visual_track or not 0 < stamp - last_time <= .12
+                    or abs(point[2] - last[2]) > .04):
+                samples.clear()
+        if not same_track and not samples:
+            # The first point must be on the incoming path. Allow a turn only
+            # after this check, with two more observations on this RGB track.
+            prediction = self.image_velocity * gap
+            distance = np.linalg.norm(delta)
+            if (gap > .22 or distance < .09 or np.linalg.norm(prediction) < .06
+                    or np.linalg.norm(delta - prediction) > .045 + .45 * gap
+                    or delta @ prediction < .90 * distance * np.linalg.norm(prediction)):
+                return False
+        samples.append((palm, point.copy(), stamp))
+        if len(samples) < 3:
+            return False
+        if same_track:
+            return True
+        first = samples[1][1][:2] - samples[0][1][:2]
+        second = point[:2] - samples[1][1][:2]
+        return (np.linalg.norm(first + second) >= .015 and first @ second > 0.
+                and min(np.linalg.norm(first), np.linalg.norm(second)) >= .003)
 
     def _previous_path_direction(self, point, palm):
         """Match a moving return against a measured section of the original path."""
@@ -235,9 +300,11 @@ class PalmContinuity:
             self.blocked = self.holding = self.identity_conflict = True
             self.matches = self.match_count = self.identity_votes = 0
             self.return_track = self.return_origin = None
+            self.solo_samples.clear()
             self.decision = "ambiguous_owner"
             return False
         if not fresh:
+            self.solo_samples.clear()
             self.decision = "no_fresh_depth"
             self.match_count = 0
             self.matches = 0
@@ -297,8 +364,15 @@ class PalmContinuity:
                                    <= min(.10, 1.25 * self.palm.span))
                     visual_match = visual_match or near_anchor or self._range_return(palm, point[2])
             if self.holding or long_gap or (not (close or visual_match) or competitor):
-                if not self._confirm_return(point, palm, stamp, dt, offset, error, visual_match, competitor, owner_match):
-                    self.match_count = max(self.matches, self.identity_votes)
+                if (self.identity_conflict or competitor or self.rival_track is not None
+                        or self.other is not None or other is not None):
+                    self.solo_samples.clear()
+                    solo_return = False
+                else:
+                    solo_return = self._solo_return(palm, point, stamp, same_track)
+                if not solo_return and not self._confirm_return(
+                        point, palm, stamp, dt, offset, error, visual_match, competitor, owner_match):
+                    self.match_count = max(self.matches, self.identity_votes, len(self.solo_samples))
                     self.decision = ("competing_palm" if competitor else
                                      "confirming_return" if self.match_count else "unmatched_jump")
                     self.blocked = True
@@ -307,9 +381,23 @@ class PalmContinuity:
                         self.holding = True
                         self.matches = self.identity_votes = 0
                     return False
-                self.match_count = max(self.matches, self.identity_votes)
+                self.match_count = max(self.matches, self.identity_votes, len(self.solo_samples))
                 self.decision = "confirmed_return"
-                self.resumed = self.holding or long_gap or range_return
+                self.resumed = self.holding or long_gap or range_return or solo_return
+        self.solo_samples.clear()
+        self.image_velocity = None
+        if (self.palm is not None and palm is not None and not self.blocked
+                and self.palm.uncontested and palm.uncontested and palm.visual_track is not None
+                and palm.visual_track is self.palm.visual_track and .01 <= stamp - self.stamp <= .12):
+            speed = (palm.xy - self.palm.xy) / (stamp - self.stamp)
+            # A single noisy jump must not establish an incoming sweep.
+            prior = self.last_image_step
+            if (prior is not None and min(np.linalg.norm(prior), np.linalg.norm(speed)) > .35
+                    and prior @ speed > .85 * np.linalg.norm(prior) * np.linalg.norm(speed)):
+                self.image_velocity = (prior + speed) * .5
+            self.last_image_step = speed
+        else:
+            self.last_image_step = None
         self.return_track = self.return_origin = None
         self.rejected = self.matches = self.identity_votes = 0
         self.holding = self.identity_conflict = False

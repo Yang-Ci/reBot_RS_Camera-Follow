@@ -18,7 +18,7 @@ from robot_follow.control.servo import ServoContext, ServoSettings, run_servo_lo
 from robot_follow.control.table_safety import feedback_error, limit_downward_velocity
 from robot_follow.perception.start_gesture import OpenPalmStartGate, is_open_palm
 from robot_follow.runtime.control import RunControl
-from robot_follow.perception.palm_identity import Palm
+from robot_follow.perception.palm_identity import Palm, PalmIdentity
 from robot_follow.runtime.observation import TargetObservation
 from robot_follow.runtime.telemetry import PhaseTelemetry
 
@@ -398,6 +398,61 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
             self.refresh()
             self.wait_for(lambda: self.context.servo_state.kf_last_seq == self.observation.sequence)
         self.assertAlmostEqual(self.context.kf.position()[0], .41)
+
+    def test_solo_recovery_inside_servo_then_overlap_and_intermittent_depth(self):
+        self.stop.set()
+        self.thread.join(2)
+        self.stop.clear()
+        cfg = FollowConfiguration()
+        cfg.apply_follow_cfg(cfg.load_follow_cfg(Path(__file__).resolve().parents[1] / 'config/follow.yaml'))
+        parts = ServoComponents.from_configuration(cfg, bearing_depth=True)
+        self.context.kf, self.context.fast_start = parts.target_filter, parts.fast_start
+        self.context.stabilize_palm = self.context.allow_new_palm_position = True
+        rows = []
+        identity = PalmIdentity()
+        self.context.diag_recorder = types.SimpleNamespace(log=rows.append)
+        self.thread = threading.Thread(target=run_servo_loop,
+                                       args=(self.context, ServoSettings.from_configuration(cfg)))
+        self.thread.start()
+
+        def frame(x, z, *, frozen=False, pair=False):
+            now = time.monotonic()
+            palm = Palm(0, np.array([.5 + x, .4]), .06 / z, 'Right', z)
+            identity.select([palm], 1, now)
+            with self.lock:
+                self.observation.position_cam = [x, 0., z]
+                self.observation.measured_palm = palm
+                self.observation.observed_at = now
+                self.observation.frozen = frozen
+                self.observation.ambiguous_palms = (palm, Palm(1, palm.xy, .13, 'Right', z)) if pair else ()
+                self.observation.sequence += 1
+                seq = self.observation.sequence
+                if not self.control.following:
+                    self.commands.put(True)
+            self.wait_for(lambda: sum(r['seq'] == seq and r['following'] for r in rows) >= 2)
+            return next(r for r in rows if r['seq'] == seq and r['following'])
+
+        for _ in range(6):
+            self.assertEqual(frame(0., .35)['identity_decision'], 'accepted')
+        for _ in range(2):
+            self.assertEqual(frame(0., .42)['new_obs'], 0)
+        restored = frame(0., .42)
+        self.assertEqual(restored['identity_decision'], 'confirmed_return')
+        self.assertEqual(restored['joint_speed'], 0.)
+        self.assertAlmostEqual(restored['target_z'], .35)
+        self.assertGreater(max(frame(.01*i, .42)['joint_speed'] for i in range(1, 16)), 0.)
+        for i in range(30):
+            rejected = frame(-.2, .42, frozen=bool(i % 2))
+            if rejected['identity_age_ms'] >= 300:
+                break
+        self.assertGreaterEqual(rejected['identity_age_ms'], 300)
+        self.assertEqual(rejected['joint_speed'], 0.)
+        self.assertIn('等待原手', rejected['error'])
+        for _ in range(4):
+            row = frame(.15, .42, pair=True)
+            self.assertEqual(row['identity_decision'], 'ambiguous_owner')
+            self.assertEqual(row['joint_speed'], 0.)
+        self.assertTrue(self.control.following)
 
     def test_ekf_holds_on_sixth_distractor_and_waits_for_three_owner_frames(self):
         # Use the production EKF worker with a same-side distractor at a different depth.

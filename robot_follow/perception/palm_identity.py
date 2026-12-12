@@ -19,6 +19,7 @@ class Palm:
     returned_from: object | None = None
     image_height: float | None = None
     track_number: int | None = None
+    uncontested: bool = False
 
     def texture_score(self, anchor):
         if self.texture is None or anchor is None or anchor.texture is None:
@@ -332,6 +333,8 @@ class PalmIdentity:
         if not continuous:
             self.track_number += 1
         palm.track_number = self.track_number
+        # Count all detections, including a second hand without valid depth.
+        palm.uncontested = solo and now - self.crowded_at > .55
         palm.visual_track = self.target.visual_track if continuous else object()
         if self.target is not None and not self.reacquired and .001 <= dt <= .15:
             self.velocity = .5 * self.velocity + .5 * np.clip((palm.xy-self.target.xy)/dt, -1.5, 1.5)

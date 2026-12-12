@@ -303,6 +303,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 rejected = not continuity.observe(
                     raw, measured_palm, other_palm, obs_seq, obs_time, velocity,
                     predicted=predicted, fresh=fresh, ambiguous_palms=ambiguous_palms)
+                continuity.expire_blocked(t0, settings.lost_hold_frames * settings.ctrl_rate)
                 if continuity.resumed:
                     context.servo_state.reset()
                     context.kf.reset()
@@ -1029,6 +1030,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 **frame_fields, "motion_mode": motion_mode,
                 "identity_decision": (continuity.decision if continuity and following else ""),
                 "identity_reject_count": continuity.rejected if continuity and following else "",
+                "identity_age_ms": (max(0., t0 - continuity.stamp) * 1000.
+                                    if continuity and following and continuity.stamp is not None else ""),
                 "identity_match_count": continuity.match_count if continuity and following else "",
                 "host_time": f"{t0:.6f}", "dt_s": f"{dt:.6f}",
                 "obs_time": obs_time if visible else "",

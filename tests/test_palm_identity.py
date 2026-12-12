@@ -109,6 +109,95 @@ class PalmIdentityTests(unittest.TestCase):
                     self.assertEqual(accepted, case == 'owner' and i == 2)
                 self.assertEqual(gate.resumed, case == 'owner')
 
+    def test_solo_depth_step_rejoins_only_after_three_consistent_measurements(self):
+        for dz in (.061, .07, -.07, .095):
+            with self.subTest(dz=dz):
+                gate, lock = PalmContinuity(), PalmIdentity()
+                for i in range(10):
+                    z = .35 if i < 6 else .35 + dz
+                    palm = hand(0, .5, z=z)
+                    palm.span = .06 / z
+                    t = i * .04
+                    lock.select([palm], 1, t)
+                    for tick in range(3):
+                        accepted = gate.observe(np.array([0., 0., z]), palm, None,
+                                                i, t, np.zeros(3), fresh=True)
+                        self.assertEqual(accepted, i < 6 or i >= 8)
+                        self.assertEqual(gate.resumed, i == 8 and tick == 0)
+                        self.assertEqual(gate.permits_pinch(palm, fresh=True, rejected=not accepted), accepted)
+
+    def test_medium_depth_step_cannot_reacquire_unverified_palm(self):
+        for case in ('side', 'same_span', 'texture', 'centre', 'other', 'broken', 'ambiguous',
+                     'inferred', 'alternating', 'interrupted'):
+            with self.subTest(case=case):
+                gate, lock = PalmContinuity(), PalmIdentity()
+                for i in range(18):
+                    test = i >= 5
+                    z = .35 if not test else .28 if case == 'alternating' and i % 2 else .42
+                    palm = hand(0, .5, z=z)
+                    palm.span = .06 / (.35 if case == 'same_span' else z)
+                    if case == 'texture':
+                        palm.texture = np.array([0., 1.]) if test else np.array([1., 0.])
+                    if test:
+                        if case == 'side':
+                            palm.side = 'Left'
+                        if case == 'inferred':
+                            palm.side = ''
+                        if case == 'centre':
+                            palm.depth = .35
+                    t = i * .04
+                    lock.select([palm], 1, t)
+                    if test and case == 'broken':
+                        palm.visual_track = object()
+                    other = hand(1, .8) if test and case == 'other' else None
+                    pair = (palm, hand(1, .51)) if case == 'ambiguous' and i == 5 else ()
+                    fresh = not (test and case == 'interrupted' and i % 3 == 1)
+                    accepted = gate.observe(np.array([0., 0., z]), palm, other, i, t, np.zeros(3),
+                                            fresh=fresh, ambiguous_palms=pair)
+                    self.assertEqual(accepted, not test)
+                    if test:
+                        self.assertFalse(gate.permits_pinch(palm, fresh=fresh, rejected=True))
+
+    def test_short_solo_sweep_gap_can_rejoin_a_turn_but_not_a_substitute(self):
+        for case in ('turn', 'recent_pair', 'stationary', 'wrong_way', 'texture', 'different_size'):
+            with self.subTest(case=case):
+                gate, lock = PalmContinuity(), PalmIdentity()
+                for i in range(6):
+                    palm = hand(0, .2 + .05*i)
+                    palm.texture = np.array([1., 0.])
+                    pair = case == 'recent_pair' and i == 5
+                    lock.select([palm, hand(1, .9)] if pair else [palm], 2 if pair else 1, .04*i)
+                    point = np.array([(palm.xy[0]-.5)*.65, 0., .4])
+                    self.assertTrue(gate.observe(point, palm, lock.other, i, .04*i, np.zeros(3), fresh=True))
+                lock.select([], 0, .24)
+                gate.observe(None, None, None, 5, .24, np.zeros(3), fresh=False)
+                for k in range(3):
+                    t = .36 + k*.04
+                    p = hand(0, .25 if case == 'wrong_way' else .65)
+                    p.xy[1] += 0. if case == 'stationary' else .025*k
+                    if case == 'different_size':
+                        p.span *= 1.4
+                    p.texture = np.array([0., 1.]) if case == 'texture' else np.array([1., 0.])
+                    self.assertEqual(lock.select([p], 1, t), 0)
+                    point = np.r_[(p.xy-[.5,.4])*.65, .4]
+                    accepted = gate.observe(point, p, lock.other, 6+k, t, np.zeros(3), fresh=True)
+                    self.assertEqual(accepted, case == 'turn' and k == 2)
+                self.assertEqual(gate.resumed, case == 'turn')
+
+    def test_blocked_track_times_out_even_with_repeated_and_interleaved_gaps(self):
+        gate = PalmContinuity()
+        anchor = hand(0, .3)
+        self.assertTrue(gate.observe(np.array([0., 0., .4]), anchor, None, 1, 1., np.zeros(3), fresh=True))
+        for i in range(2, 10):
+            t = 1. + .04*(i-1)
+            self.assertFalse(gate.observe(np.array([.25, 0., .4]), hand(0, .8), None, i, t,
+                                          np.zeros(3), fresh=i % 2 == 0))
+            gate.expire_blocked(t, .30)
+            self.assertEqual(gate.holding, i == 9)
+        self.assertTrue(gate.blocked)
+        self.assertIs(gate.palm, anchor)
+        self.assertFalse(gate.permits_pinch(anchor, fresh=True, rejected=False))
+
     def test_ekf_nearby_competing_palm_cannot_vote_for_a_return(self):
         gate = PalmContinuity()
         owner, other = hand(0, .40), hand(1, .50)
