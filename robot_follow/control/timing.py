@@ -6,6 +6,65 @@ import math
 import numpy as np
 
 
+class LateralMotion:
+    """Low-lag bearing changes on a single verified Gemini 305 palm."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.track = self.stamp = self.ray = self.step = self.sequence = None
+        self.weight = 0.
+        self.reversing = False
+        self.velocity = None
+        self.interval = 0.
+
+    def update(self, point, palm, sequence, stamp, depth):
+        if palm.visual_track is not self.track:
+            self.reset()
+        if sequence == self.sequence:
+            return
+        self.weight = 0.
+        self.reversing = False
+        if point[2] <= 0 or not np.isfinite(point).all():
+            self.reset()
+            return
+        ray = np.asarray(point[:2]) / point[2]
+        dt = stamp - self.stamp if self.stamp is not None else 0.
+        if .010 <= dt <= .10:
+            step = (ray - self.ray) * depth / dt
+            if self.step is not None:
+                a, b = np.linalg.norm(self.step), np.linalg.norm(step)
+                # Ignore a solitary spike or a zero crossing. Two consistent
+                # intervals support the new direction, never the depth axis.
+                if (min(a, b) > .06 and max(a, b) < 3. * min(a, b)
+                        and self.step @ step > .65 * a * b):
+                    self.velocity = .4 * self.step + .6 * step
+                    travel = np.linalg.norm(step * dt + self.step * self.interval)
+                    self.weight = min(1., (min(a, b) - .06) / .16, max(0., (travel - .010) / .012))
+                elif b * dt > .007 and b > .15 and a > .07 and self.step @ step < -.45 * a * b:
+                    self.reversing = True
+            self.step, self.interval = step, dt
+        else:
+            self.step = None
+        self.sequence, self.stamp, self.ray, self.track = sequence, stamp, ray, palm.visual_track
+
+    def blend(self, position, velocity, moving, anchor, speed_limit):
+        """Apply a bounded XY correction to copies, never to identity or depth."""
+        if self.reversing and moving and velocity[:2] @ self.step < 0.:
+            # The first contrary step can brake stale lead, never start a new sweep.
+            velocity[:2] *= .15
+        if not self.weight:
+            return 0.
+        xy = self.ray * position[2]
+        if not moving and (anchor is None or np.linalg.norm(xy - anchor[:2]) < .025):
+            return 0.
+        position[:2] += self.weight * np.clip(xy - position[:2], -.06, .06)
+        change = np.clip(self.velocity, -speed_limit, speed_limit) - velocity[:2]
+        velocity[:2] += self.weight * np.clip(change, -speed_limit, speed_limit)
+        return self.weight
+
+
 class OpticalFlowSpeedLimit:
     """Scale translation using distinct camera frames during an optical-flow bridge."""
 

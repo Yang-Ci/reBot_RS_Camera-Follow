@@ -7,12 +7,43 @@ import numpy as np
 from robot_follow.configuration.follow import FollowConfiguration
 from robot_follow.control.components import ServoComponents
 from robot_follow.control.state import ServoState
-from robot_follow.control.timing import OpticalFlowSpeedLimit
+from robot_follow.control.timing import LateralMotion, OpticalFlowSpeedLimit
+from robot_follow.perception.palm_identity import Palm
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class ServoComponentsTests(unittest.TestCase):
+    def test_lateral_motion_requires_a_continuous_sweep_and_keeps_range(self):
+        motion = LateralMotion()
+        hand = Palm(0, np.array([.5, .375]), .15, 'Right', .35, visual_track=object())
+        for seq, x in enumerate((0., .02, .04)):
+            for _ in range(4):
+                motion.update([x, 0., .35], hand, seq, seq*.04, .35)
+            self.assertEqual(motion.weight > 0., seq == 2)
+        position, velocity = np.array([.01, 0., .35]), np.array([.1, 0., -.3])
+        self.assertEqual(motion.blend(position, velocity, True, None, .4), 1.)
+        np.testing.assert_allclose(position, [.04, 0., .35])
+        np.testing.assert_allclose(velocity, [.4, 0., -.3])
+        motion.update([.02, 0., .35], hand, 3, .12, .35)
+        self.assertTrue(motion.reversing)
+        motion.blend(position, velocity, True, None, .4)
+        np.testing.assert_allclose(velocity, [.06, 0., -.3])
+        motion.update([0., 0., .35], hand, 4, .16, .35)
+        motion.blend(position, velocity, True, None, .4)
+        self.assertLess(velocity[0], 0.)
+        hand.visual_track = object()
+        motion.update([-.02, 0., .35], hand, 5, .20, .35)
+        self.assertEqual(motion.weight, 0.)
+        self.assertFalse(motion.reversing)
+
+    def test_lateral_motion_ignores_rest_noise_spikes_and_expired_steps(self):
+        motion = LateralMotion()
+        hand = Palm(0, np.array([.5, .375]), .15, 'Right', .35, visual_track=object())
+        for i, x in enumerate((0., .002, .003, -.040, .003, .003, .02, .04)):
+            motion.update([x, .01, .35], hand, i, i*.02 + (.2 if i == 7 else 0.), .35)
+            self.assertEqual(motion.weight, 0.)
+
     def test_optical_flow_limit_uses_elapsed_frames_and_recovers_on_measurements(self):
         limit = OpticalFlowSpeedLimit()
         self.assertEqual(limit.update(True, 1.), 1.)

@@ -27,7 +27,7 @@ DIAG_FIELDS = [
     "obs_bridged", "obs_stale", "frame_id", "hand_mode", "hand_source", "depth_source", "depth_status", "motion_mode",
     *(f"{name}_{i}" for name in ("qd_cmd_rad_s", "qd_motor_rad_s") for i in range(1, 7)),
     "identity_decision", "identity_reject_count", "identity_match_count", "identity_age_ms",
-    "palm_brake_scale", "optical_flow_speed_scale",
+    "palm_brake_scale", "optical_flow_speed_scale", "lateral_weight", "lateral_reversing",
 ]
 
 

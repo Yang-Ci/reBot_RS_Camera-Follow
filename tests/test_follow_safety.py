@@ -399,6 +399,63 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
             self.wait_for(lambda: self.context.servo_state.kf_last_seq == self.observation.sequence)
         self.assertAlmostEqual(self.context.kf.position()[0], .41)
 
+    def test_fast_reversal_through_centre_and_immediate_overlap_hold(self):
+        # Virtual 100 Hz servo, 25 Hz camera. Integrate the command as an ideal
+        # translation and supply the camera-relative palm back to the worker.
+        self.stop.set()
+        self.thread.join(2)
+        cfg = FollowConfiguration()
+        profile = cfg.load_follow_cfg(Path(__file__).resolve().parents[1] / 'config/follow.yaml')
+        profile['follow'].update(position_deadband=.03, deadband_hysteresis=5/3)
+        cfg.apply_follow_cfg(profile)
+        parts = ServoComponents.from_configuration(cfg, bearing_depth=True)
+        ctx = self.context
+        ctx.kf, ctx.fast_start = parts.target_filter, parts.fast_start
+        ctx.stabilize_palm = ctx.allow_new_palm_position = True
+        ctx.lambda_gain_xyz = np.full(3, 2.1)
+        ctx.max_vel_cart = .4
+        ctx.control.following = True
+        ctx.compute_tcp_fk_and_jacobian = lambda r, q: (np.array([.1+q[0], .12, .34]), np.eye(3), np.eye(6))
+        rows, identity = [], PalmIdentity()
+        ctx.diag_recorder = types.SimpleNamespace(log=rows.append)
+        def clock():
+            return 10. + len(rows) * .01
+        def tick():
+            i = len(rows)
+            if i >= 225:
+                return True
+            if i:
+                self.robot.q[0] += .01 * float(rows[-1]['qd_cmd_rad_s_1'] or 0.)
+            if i % 4 == 0:
+                stamp = clock() - .025
+                x = .1 * (1 - 2*abs((max(0., stamp-10.4)/.48 + .5) % 2 - 1)) - self.robot.q[0]
+                p = Palm(0, np.array([.5 + x*1.65, .375]), .17, 'Right', .35)
+                identity.select([p], 1, stamp)
+                track = dict(x3d=x, y3d=0., z3d=.35, lost=0, measured_palm=p, measured_point=[x, 0., .35])
+                if i == 112:
+                    track = dict(lost=1)
+                other = Palm(1, p.xy.copy(), .17, 'Left', .35)
+                self.observation.publish(track, observed_at=stamp, arrived_at=stamp, published_at=clock(),
+                                         hardware_time=False, ambiguous_palms=(p, other) if i >= 204 else ())
+            return False
+        ctx.stop_ctrl = types.SimpleNamespace(is_set=tick, wait=lambda delay: None)
+        ctx.feedback_sampler = types.SimpleNamespace(snapshot=lambda: dict(
+            time=clock(), read_ms=.5, actual=self.robot.q.copy(), command=self.robot.q.copy()))
+        from robot_follow.control.servo import _run_servo_loop
+        with mock.patch('robot_follow.control.servo.time', types.SimpleNamespace(monotonic=clock)):
+            _run_servo_loop(ctx, ServoSettings.from_configuration(cfg))
+        speed = np.array([float(r['qd_cmd_rad_s_1'] or 0.) for r in rows])
+        self.assertTrue(np.all(speed[:40] == 0.))
+        for turn, direction in ((64, -1), (112, 1), (160, -1)):
+            self.assertGreater(np.max(direction * speed[turn:turn+22]), .015)
+        self.assertLessEqual(np.count_nonzero(speed[65:200] == 0.), 5)
+        self.assertLessEqual(np.max(abs(speed)), ctx.max_vel_cart)
+        self.assertGreater(abs(speed[203]), .01)
+        for row in rows[204:]:
+            self.assertEqual(row['identity_decision'], 'ambiguous_owner')
+            self.assertEqual(row['joint_speed'], 0.)
+            self.assertEqual(row['lateral_weight'], 0.)
+
     def test_solo_recovery_inside_servo_then_overlap_and_intermittent_depth(self):
         self.stop.set()
         self.thread.join(2)

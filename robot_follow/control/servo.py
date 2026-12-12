@@ -29,7 +29,7 @@ from robot_follow.control.timing import (scaled_decay, compensate_palm_velocity,
     dynamic_lead_seconds, camera_point_to_world, world_point_to_camera,
     adaptive_feedforward_scale, scaled_alpha, horizontal_radial_soft_wall,
     camera_twist_from_tcp, AxisProcessNoiseGate, FastStartGate, SlowFollowGate,
-    AdaptiveLeadGate, OpticalFlowSpeedLimit, PalmDecelerationBrake, StaticVelocityHold)
+    AdaptiveLeadGate, LateralMotion, OpticalFlowSpeedLimit, PalmDecelerationBrake, StaticVelocityHold)
 
 if TYPE_CHECKING:
     from robot_follow.runtime.diagnostics import ActualFeedbackSampler, DiagnosticRecorder
@@ -194,6 +194,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
     depth_recovery = DepthTargetRecovery(target_desired, allow_new_position=context.allow_new_palm_position)
     continuity = (PalmContinuity()
                   if settings.kf_enable and isinstance(context.kf, BearingDepthEKF) else None)
+    lateral = LateralMotion()
     last_pinch_sequence = 0
     while not context.stop_ctrl.is_set():
         while not context.web_commands.empty():
@@ -355,6 +356,14 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
         else:
             context.servo_state.lost_counter = 0
 
+        reliable_xy = (settings.reversal_fast_response and continuity is not None and fresh
+                       and not rejected and not depth_recovery.holding and not identity_hold
+                       and recovery_weight >= 1. and measured_point is not None and measured_palm is not None
+                       and measured_palm.uncontested and measured_palm.visual_track is not None)
+        if reliable_xy:
+            lateral.update(measured_point, measured_palm, obs_seq, obs_time, target_cam[2])
+        else:
+            lateral.reset()
         palm_input = None
         if palm_filter is not None:
             if (following and not rejected and visible and target_cam is not None and not frozen_meas and not bridged
@@ -369,6 +378,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
         new_kf_meas = bool(not rejected and visible and target_cam is not None and not depth_recovery.holding
                            and not frozen_meas and obs_seq != context.servo_state.kf_last_seq)
         lead_s = 0.0
+        lateral_weight = 0.
         if settings.kf_enable:
             context.servo_state.kf_rejected_now = rejected
             if not visible or frozen_meas:
@@ -442,6 +452,9 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.servo_state.kf_last_seq = obs_seq
 
             _kv_raw = context.kf.velocity() if context.kf.initialized else np.zeros(3)
+            lateral_position = context.kf.position()
+            lateral_weight = lateral.blend(lateral_position, _kv_raw, context.servo_state.ff_moving,
+                                            context.servo_state.hold_latch, settings.ff_max_vel)
             if frozen_meas:
                 # Original behavior: preserve lateral tracking, suppress stale depth velocity.
                 _kv_raw[2] = 0.0
@@ -478,6 +491,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                         visible and not frozen_meas and not context.servo_state.kf_rejected_now):
                     context.servo_state.ff_moving = False
                     context.servo_state.ff_exit_count = 0
+            elif (new_kf_meas and context.fast_start.enable and lateral_weight > .6
+                  and np.linalg.norm(_kv[:2]) > settings.ff_kf_deadband_on):
+                context.servo_state.ff_moving = True
+                context.servo_state.ff_exit_count = 0
             elif _kvn > settings.ff_kf_deadband_on:
                 context.servo_state.ff_exit_count += 1
                 if context.servo_state.ff_exit_count >= settings.kf_ff_exit_frames:
@@ -615,7 +632,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 age_s = measurement_age(t0, context.servo_state.kf_time, max_age=0.25)
                 # 年龄外推必须用原始相机系速度：静止手掌在机械臂运动时
                 # 的视位置变化，正是“现在”应有的观测位置。
-                now_target = context.kf.position() + _kv_raw * age_s
+                now_target = lateral_position + _kv_raw * age_s
                 lead_error_now = float(np.linalg.norm(
                     now_target - np.array([0.0, 0.0, context.desired_depth])))
                 if context.servo_state.hold_latch is not None:
@@ -724,6 +741,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     and not context.servo_state.kf_rejected_now)
                 pos_err_cam = target_cam - target_desired
                 pos_err_norm = float(np.linalg.norm(pos_err_cam))
+                # Keep lateral motion continuous through image centre. Range and
+                # orientation retain their existing deadbands.
+                crossing = (reliable_xy and context.servo_state.ff_moving
+                            and np.linalg.norm(_kv[:2]) > stop_speed)
                 if context.servo_state.in_deadband:
                     if pos_err_norm > settings.position_deadband * settings.deadband_hysteresis:
                         context.servo_state.in_deadband = False
@@ -732,6 +753,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 v_cam = np.zeros(6)
                 if not context.servo_state.in_deadband:
                     v_cam[:3] = settings.servo_direction * context.lambda_gain_xyz * pos_err_cam
+                elif crossing:
+                    v_cam[:2] = settings.servo_direction * context.lambda_gain_xyz[:2] * pos_err_cam[:2]
 
                 context.servo_state.ff_taper_now = settings.ff_taper_dist
                 context.servo_state.ff_approach_speed = 0.0
@@ -744,7 +767,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                             context.servo_state.target_vel_f = (settings.ff_smooth * tv
                                                + (1 - settings.ff_smooth) * context.servo_state.target_vel_f)
                     context.servo_state.prev_target_cam = target_cam.copy()
-                    if context.servo_state.in_deadband or \
+                    if (context.servo_state.in_deadband and not crossing) or \
                             np.linalg.norm(context.servo_state.target_vel_f) < settings.ff_min_speed:
                         context.servo_state.target_vel_f = np.zeros(3)
                     else:
@@ -754,8 +777,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                                 settings.ff_adaptive_taper_enable, settings.ff_taper_speed_ref,
                                 settings.ff_taper_max_dist)
                         context.servo_state.ff_scale_now = ff_scale
-                        v_cam[:3] += (settings.vel_feedforward * ff_scale
-                                      * context.servo_state.target_vel_f)
+                        feed = settings.vel_feedforward * context.servo_state.target_vel_f
+                        v_cam[:2] += max(ff_scale, .45 * lateral_weight) * feed[:2]
+                        if not context.servo_state.in_deadband:
+                            v_cam[2] += ff_scale * feed[2]
 
                 # 静止时保持当前机械臂位姿：不再追世界系掌心点做
                 # “对中/补距离”运动。手掌停住后目标立即冻结，避免
@@ -824,7 +849,18 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 else:
                     context.servo_state.prev_cmd_vel = context.servo_state.actual_velocity[:3].copy()
 
-                v_tcp = camera_velocity_to_tcp(context.servo_state.actual_velocity, context.t_tcp_camera)
+                # Allow the acceleration limiter to finish a normal XY stop.
+                # Lost confidence or a protective hold always takes precedence.
+                easing = (reliable_xy and not context.stationary_joint_hold_active[0]
+                          and np.linalg.norm(context.servo_state.actual_velocity[:2]) > .01)
+                velocity = context.servo_state.actual_velocity
+                if crossing or easing:
+                    if context.servo_state.in_deadband or context.servo_state.hold_latch is not None:
+                        velocity = velocity.copy()
+                        velocity[2] = 0.
+                    if context.servo_state.hold_latch is not None:
+                        angular_world[:] = 0.
+                v_tcp = camera_velocity_to_tcp(velocity, context.t_tcp_camera)
                 v_world = np.zeros(6)
                 v_world[0:3] = tcp_rot @ v_tcp[0:3]
                 v_world[3:6] = angular_world
@@ -874,12 +910,12 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
 
                 joint_vel = compute_damped_pseudoinverse(J_robot, damping) @ v_world
                 joint_vel = np.clip(joint_vel, -settings.max_vel_joint, settings.max_vel_joint)
-                if (context.servo_state.in_deadband and
+                if (context.servo_state.in_deadband and not crossing and not easing and
                         np.linalg.norm(ori_err) <= settings.orientation_deadband):
                     joint_vel[:] = 0.0
                 joint_vel = context.apply_stationary_joint_hold(
                     context.robot, context.stationary_joint_hold or depth_recovery.holding or identity_hold,
-                    context.servo_state.hold_latch is not None or depth_recovery.holding or identity_hold,
+                    (context.servo_state.hold_latch is not None and not easing) or depth_recovery.holding or identity_hold,
                     context.stationary_joint_hold_active, joint_vel)
                 if context.stationary_joint_hold_active[0]:
                     context.servo_state.actual_velocity[:] = 0.0
@@ -1056,6 +1092,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 "ff_taper_now": context.servo_state.ff_taper_now,
                 "ff_approach_speed": context.servo_state.ff_approach_speed,
                 "ff_scale": context.servo_state.ff_scale_now,
+                "lateral_weight": lateral_weight,
+                "lateral_reversing": int(lateral.reversing),
                 "palm_brake_scale": brake_scale,
                 "optical_flow_speed_scale": flow_scale,
                 "fb_valid": int(feedback_fresh),
