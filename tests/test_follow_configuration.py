@@ -36,6 +36,13 @@ class FollowConfigurationTests(unittest.TestCase):
         config.workspace_min[0] = original + .01
         self.assertEqual(snapshot.workspace_min[0], original)
 
+    def test_stop_transport_bounds(self):
+        values = FollowConfiguration().load_follow_cfg(ROOT / 'config/follow.yaml')
+        for delay in (-1., 81., float('nan')):
+            values['follow']['palm_stop_transport_ms'] = delay
+            with self.assertRaisesRegex(ValueError, 'palm_stop_transport_ms'):
+                validate_follow_cfg(values)
+
     def test_missing_file_uses_new_instance_defaults(self):
         config = FollowConfiguration()
         defaults = config.load_follow_cfg(ROOT / 'config/this-file-does-not-exist.yaml')

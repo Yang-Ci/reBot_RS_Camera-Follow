@@ -31,6 +31,8 @@ class HandFrame:
     def target_wait(self):
         if not self.detected_hands or self.pixel is not None:
             return ''
+        if self.identity_state == 'waiting_owner':
+            return '等待原手重新出现'
         if self.identity_state == 'no_valid_palm':
             return '已检测到手，掌心坐标无效'
         return '已检测到多只手，等待确认目标' if self.detected_hands > 1 else '已检测到手，等待确认目标'
@@ -54,6 +56,8 @@ class HandPipeline:
         self.mask_rgb_gripper = mask_rgb_gripper
         self.gripper_mask = None
         self.sample_palm_interior = sample_palm_interior
+        self._measured_palm = None
+        self._measured_at = None
 
     def _interior_depth(self, depth, scale, landmarks, shape):
         """Confirm a depth cluster at distinct points inside a detected palm."""
@@ -110,11 +114,14 @@ class HandPipeline:
         self.depth_gate.reset_reference()
         self.depth_gate.depth_filter = depth_filter
         self.bridge.reset()
+        self._measured_palm = None
+        self._measured_at = None
         if isinstance(getattr(self.detector, 'identity', None), PalmIdentity):
             self.detector.identity = PalmIdentity()
         self.tracker = self.tracker_factory()
 
-    def process(self, color_image, depth_raw, depth_scale, now: float | None = None, *, recovery_palm=None, recovery_rival=None) -> HandFrame:
+    def process(self, color_image, depth_raw, depth_scale, now: float | None = None, *,
+                recovery_palm=None, recovery_rival=None, keep_owner=False) -> HandFrame:
         detection_image = cv2.medianBlur(color_image, 9) if self.infrared else color_image
         if self.mask_rgb_gripper:
             h, w = color_image.shape[:2]
@@ -123,6 +130,19 @@ class HandPipeline:
             detection_image = self.gripper_mask.apply_rgb(detection_image)
         identity = getattr(self.detector, 'identity', None)
         if isinstance(identity, PalmIdentity):
+            identity.release_on_empty = keep_owner
+            # Only a previously depth-validated track can own the wrist.
+            # A distant false positive after an exit must not lock out the hand.
+            identity.keep_owner = (keep_owner and self._measured_palm is not None
+                                   and identity.target is not None
+                                   and identity.target.visual_track is self._measured_palm.visual_track)
+            identity.wrist_reference = None
+            # This short-lived hint only resolves two candidates when one
+            # is beyond the initial depth range. It can never veto a solo hand.
+            if (keep_owner and self._measured_palm is not None
+                    and now is not None and 0. < now - self._measured_at <= 1.5):
+                limit = self.depth_gate.desired_depth + REACQUISITION_DEPTH_MARGIN_M
+                identity.wrist_reference = (self._measured_palm, limit)
             identity.recovery_palm = recovery_palm
             identity.recovery_rival = recovery_rival
             previous = identity.target
@@ -185,6 +205,10 @@ class HandPipeline:
                 track['measured_palm'] = identity.target if measured else None
                 track['other_palm'] = identity.other if measured else None
                 track['measured_point'] = self.project(u, v, depth_m) if measured else None
+                if (measured and track['lost'] == 0 and track.get('z3d', 0.) > 0.
+                        and identity.target is not None and (identity.target.solo or identity.target.matched_owner)):
+                    self._measured_palm = identity.target
+                    self._measured_at = now
             track['depth_center_m'] = center_depth
             track['depth_source'] = 'palm_interior' if palm_supported else 'center' if center_depth > 0 else ''
         world = getattr(self.detector, 'world_landmarks', None) if landmarks is not None else None

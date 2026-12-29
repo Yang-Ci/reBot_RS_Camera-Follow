@@ -117,7 +117,8 @@ class AdapterInitializationTests(unittest.TestCase):
         io = mock.Mock()
         io.read_joint_positions_deg.side_effect = RuntimeError('CAN feedback failed')
         self.adapter.pin.buildModelFromUrdf = mock.Mock(return_value=model)
-        with mock.patch.object(self.adapter, '_ArmIO', return_value=io):
+        with mock.patch.object(self.adapter, 'current_calibration', return_value={}), \
+                mock.patch.object(self.adapter, '_ArmIO', return_value=io):
             with self.assertRaisesRegex(RuntimeError, 'CAN feedback failed'):
                 self.adapter.RebotAdapter()
         io.stop.assert_called_once_with()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, fields
 from queue import SimpleQueue
 from threading import Event
@@ -10,21 +12,30 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 
-from robot_follow.control.boundary_home import return_at_boundary, workspace_braking
+from robot_follow.control.boundary_home import (constrain_joint_velocity, project_velocity,
+                                                return_at_boundary, workspace_limits)
 from robot_follow.control.feedback import near_limit_feedback_error, feedback_corrected_joints
 from robot_follow.control.depth_recovery import DepthTargetRecovery
+from robot_follow.control.hand_rings import (HandRings, MAX_GAP_S, smooth_chase,
+                                             wrist_orientation_weight)
+from robot_follow.control.planar import PlanarFollower
+from robot_follow.control.trajectory import JointTrajectory, limit_norm
 from robot_follow.perception.palm_stabilizer import PalmStabilizer
-from robot_follow.control.table_safety import TABLE_HOME_HEIGHT_M, feedback_error, limit_downward_velocity
+from robot_follow.control.table_safety import (SLOWDOWN_HEIGHT_M, TABLE_HOME_HEIGHT_M,
+                                               feedback_error, limit_downward_velocity,
+                                               trajectory_downward_cap)
 from robot_follow.control.state import ServoState
+from robot_follow.control.j5 import J5Fault, J5TrackingGuard
 from robot_follow.runtime.observation import TargetObservation
-from robot_follow.runtime.control import RunControl
+from robot_follow.runtime.control import EMPTY_RETURN_S, RunControl
 from robot_follow.runtime.telemetry import LiveTelemetryPublisher, gripper_command_fields
 from robot_follow.hardware.interfaces import RobotControl
 from robot_follow.control.target_filter import BearingDepthEKF, KalmanTarget3D
 from robot_follow.control.palm_continuity import PalmContinuity
+from robot_follow.control.palm_stop import PalmStopObserver
 from robot_follow.control.kinematics import (compute_damped_pseudoinverse, compute_manipulability,
     compute_orientation_error, camera_velocity_to_tcp)
-from robot_follow.runtime.diagnostics import feedback_age_ms
+from robot_follow.runtime.diagnostics import J5_FIELDS, feedback_age_ms
 from robot_follow.control.timing import (scaled_decay, compensate_palm_velocity, measurement_age,
     dynamic_lead_seconds, camera_point_to_world, world_point_to_camera,
     adaptive_feedforward_scale, scaled_alpha, horizontal_radial_soft_wall,
@@ -75,7 +86,13 @@ class ServoContext:
     gripper_move_threshold: float = 0.
     gripper_bounds: tuple = (None, None)
     allow_new_palm_position: bool = False
+    confirm_palm_return: bool = False
+    smooth_trajectory: bool = False
+    wrist_rings: HandRings | None = None
+    planar: PlanarFollower | None = None
+    gesture_gripper: Any = None
     stabilize_palm: bool = False
+    palm_stop_transport_s: float = 0.
     boundary_home_speed: float = 0.
     phase_telemetry: Any = None
 
@@ -181,24 +198,91 @@ def run_servo_loop(context: ServoContext, settings: ServoSettings):
             context.stop_ctrl.wait(.5)
 
 
+def _wrist_target(palm, other, ambiguous):
+    """The wrist tracker can associate one owner even when another hand is visible."""
+    return (palm is not None and palm.visual_track is not None and not ambiguous
+            and ((palm.solo and other is None) or palm.matched_owner))
+
+
+def _wrist_hold_reason(fields, *, visible, bridged, multiple):
+    """Report what interrupted the current frame, even without a valid depth."""
+    count = fields.get('detected_hands')
+    if not visible and ((count is not None and count > 1) or (count is None and multiple)):
+        return '暂时无法确认目标手，保持位置'
+    if fields.get('hand_mode') == 'selecting':
+        return (fields.get('depth_status') or '等待确认目标') + '，保持位置'
+    if not visible or bridged:
+        return '手掌丢失，保持位置'
+    return '等待目标手的有效深度，保持位置'
+
+
+def _check_empty_scene(context, waiting_for_feedback):
+    """Caller holds the publication lock, after the servo and pause checks."""
+    control = context.control
+    if waiting_for_feedback or context.observation.visible or not context.follow_enabled:
+        control.clear_empty_scene()
+        return
+    remaining = control.empty_remaining(time.monotonic())
+    if remaining is None or not context.web_commands.empty():
+        return
+    if remaining > 0.:
+        context.control_status['error'] = f'手掌丢失，{max(.1, remaining):.1f} 秒后自动回零，空格暂停可取消'
+        return
+    # Use the same single shutdown path as Q/Esc. Only RuntimeResources
+    # may initiate the return, after the servo and feedback reader stop.
+    control.following = control.gesture_start_allowed = False
+    control.quit_requested.set()
+    context.control_status.update(active=False, error='连续未检测到手，正在自动回零失能')
+    print(f'[自动回零] 连续 {EMPTY_RETURN_S:g} 秒未检测到手，结束跟随并回零失能', flush=True)
+
+
 def _run_servo_loop(context: ServoContext, settings: ServoSettings):
     next_deadline = time.monotonic()
     last_loop_time = None
     _zero3 = np.zeros(3)
     target_desired = np.array([0.0, 0.0, context.desired_depth])
     last_cached_stamp = None
+    j5_guard = J5TrackingGuard()
     reset_after_home = False
-    palm_filter = PalmStabilizer(median_of_three=True) if context.stabilize_palm else None
-    palm_brake = PalmDecelerationBrake() if context.stabilize_palm else None
-    flow_limit = OpticalFlowSpeedLimit() if context.stabilize_palm else None
-    depth_recovery = DepthTargetRecovery(target_desired, allow_new_position=context.allow_new_palm_position)
+    trajectory = JointTrajectory(acceleration_rise_s=.015) if context.smooth_trajectory else None
+    rings = context.wrist_rings
+    wrist_max_age = min(MAX_GAP_S, settings.target_stale_s)
+    high_speed = rings.high_speed_weight(context.max_vel_cart) if rings is not None else 0.
+    last_chase = 0.
+    palm_filter = (PalmStabilizer(median_of_three=not context.smooth_trajectory)
+                   if context.stabilize_palm else None)
+    # The rings already brake on distance to the centre. Multiplying by
+    # speed / recent peak as well causes a dip and rebound on every slow turn.
+    palm_brake = PalmDecelerationBrake() if context.stabilize_palm and rings is None else None
+    # Profile EMA/decay coefficients and legacy tick counts are specified at
+    # 100 Hz. New camera-frame confirmation counts remain independent of this.
+    motion_ticks = max(1, round(settings.kf_ff_exit_frames * .010 / settings.ctrl_rate))
+    settle_ticks = max(1, round(.080 / settings.ctrl_rate))
+    # Wrist rings hold on every optical-flow frame, so there is no flow
+    # velocity to throttle when a measured wrist target returns.
+    flow_limit = OpticalFlowSpeedLimit() if context.stabilize_palm and rings is None else None
+    depth_recovery = DepthTargetRecovery(target_desired, allow_new_position=context.allow_new_palm_position,
+                                         require_single_track=context.confirm_palm_return)
     continuity = (PalmContinuity()
                   if settings.kf_enable and isinstance(context.kf, BearingDepthEKF) else None)
     lateral = LateralMotion()
+    # Wrist motion compensation still drives feed-forward and slow sweeps
+    # when stationary joint holding is disabled.
+    stop_observer = (PalmStopObserver() if continuity is not None and context.table_safety_enabled
+                     and context.t_tcp_camera is not None else None)
+    solo_positioning = False
     last_pinch_sequence = 0
-    while not context.stop_ctrl.is_set():
+    was_following = False
+    wrist_started_at = 0.
+    discarded_step = None
+    while not context.stop_ctrl.is_set() and not context.control.quit_requested.is_set():
+        pause_requested = False
         while not context.web_commands.empty():
             requested = context.web_commands.get_nowait()
+            # If multiple signals arrive in one tick, pause always wins.
+            if pause_requested:
+                continue
+            pause_requested = requested is False
             with context.lock:
                 if requested == 'gesture':
                     if context.control.gesture_start_allowed and context.follow_enabled:
@@ -207,6 +291,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 else:
                     context.control.following = bool(requested) and context.follow_enabled
                     context.control.gesture_start_allowed = False
+                    if pause_requested:
+                        context.control.clear_empty_scene()
+                        if not context.control_status.get('error') or '秒后自动回零' in context.control_status['error']:
+                            context.control_status['error'] = '手动暂停，按 R 或点击开始跟随恢复'
         if context.robot.is_stopping():
             with context.lock:
                 context.control.following = False
@@ -218,8 +306,16 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
         dt = (settings.ctrl_rate if last_loop_time is None else
               float(np.clip(t0 - last_loop_time, 1e-3, 0.06)))
         last_loop_time = t0
+        # A replacement frame gets the discarded step's time budget once.
+        # Don't let a stalled loop catch up with a large acceleration jump.
+        retrying = discarded_step is not None
+        cycle_start, previous_dt = discarded_step if retrying else (t0, 0.)
+        discarded_step = None
+        cycle_dt = dt + previous_dt
+        motion_dt = min(cycle_dt, 3 * settings.ctrl_rate) if rings is not None else dt
         q_cmd_log = None
         qd_cmd_log = None
+        trajectory_height_log = orientation_log = ""
         context.servo_state.static_hold_now = False
         compensated_speed_log = None
 
@@ -227,13 +323,16 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             following = context.control.following and not reset_after_home
             reset_after_home = False
             frame_fields = context.observation.frame_fields
+            planar_sample = context.observation.planar_sample
             target_cam = (None if context.observation.position_cam is None
                           else np.array(context.observation.position_cam, dtype=np.float64))
             observed_target = target_cam
             pinch_sequence = context.observation.pinch_sequence
             pinch_sample = context.observation.pinch_sample
             ambiguous_palms = context.observation.ambiguous_palms
+            ambiguous_at = context.observation.ambiguous_at
             measured_point = context.observation.measured_point
+            depth_window = context.observation.depth_window if rings is not None else ()
             measured_palm = context.observation.measured_palm
             other_palm = context.observation.other_palm
             frozen_meas = context.observation.frozen
@@ -244,6 +343,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             arrival_time = context.observation.arrived_at
             pub_time = context.observation.published_at
             hw_time_used = context.observation.hardware_time
+            processing_ms = context.observation.processing_ms
 
         if following and context.near_limit_home:
             snapshot = context.feedback_sampler.snapshot() if context.feedback_sampler is not None else None
@@ -264,14 +364,19 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
         # Keep the original observation-loss/coasting behavior while still
         # requiring fresh actual-joint feedback for tabletop protection.
         table_feedback = None
+        feedback_tcp = None
         waiting_for_feedback = False
         if not following:
+            last_chase = 0.
+            if trajectory is not None:
+                trajectory.reset()
+            j5_guard.reset()
             last_cached_stamp = None
         if following and context.table_safety_enabled:
             table_feedback = (context.feedback_sampler.snapshot()
                               if context.feedback_sampler is not None else None)
             now = time.monotonic()
-            reason = feedback_error(table_feedback, now)
+            reason = feedback_error(table_feedback, now, j5_guard=j5_guard)
             if (table_feedback is None and last_cached_stamp is not None
                     and 0 <= now - last_cached_stamp < .100):
                 waiting_for_feedback = True
@@ -281,6 +386,16 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             if (not reason and target_cam is not None and
                     (target_cam.shape != (3,) or not np.all(np.isfinite(target_cam)))):
                 reason = '手掌目标无效，已暂停'
+            # Record feedback even on a missed frame. The next exposure
+            # may have occurred while the command loop was holding.
+            if not reason and not waiting_for_feedback and stop_observer is not None:
+                try:
+                    feedback_tcp, rotation, _ = context.compute_tcp_fk_and_jacobian(
+                        context.robot, table_feedback['actual'])
+                    stop_observer.record_pose(table_feedback['time'], feedback_tcp, rotation,
+                                              context.t_tcp_camera)
+                except Exception as exc:
+                    reason = f'反馈位姿计算失败，已暂停: {exc}'
             if reason:
                 with context.lock:
                     context.control.following = False
@@ -290,8 +405,26 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 print(f'\n[安全] {reason}', flush=True)
                 following = False
 
+        if was_following and not following and context.gesture_gripper is not None:
+            _freeze_gripper(context.robot, context.gesture_gripper)
+        just_started = following and not was_following
+        if just_started or waiting_for_feedback:
+            wrist_started_at = t0
+        was_following = following
+        if context.planar is not None:
+            retry = _planar_tick(context, settings, t0, cycle_dt, following, just_started, table_feedback,
+                                 waiting_for_feedback, planar_sample, visible, obs_seq, obs_time, frame_fields,
+                                 can_retry=not retrying, cycle_start=cycle_start)
+            if retry:
+                discarded_step = (t0, dt)
+                next_deadline = max(t0, next_deadline - settings.ctrl_rate)
+                continue
+            next_deadline = _wait_cycle(context, next_deadline)
+            continue
+
         rejected = False
-        fresh = False
+        fresh = (following and visible and target_cam is not None
+                 and not (bridged or frozen_meas or waiting_for_feedback))
         if continuity is not None:
             if following:
                 raw = np.asarray(measured_point) if measured_point is not None else observed_target
@@ -300,30 +433,61 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 if context.kf.initialized:
                     dt_obs = np.clip(obs_time - context.servo_state.kf_time, 0., .08)
                     predicted = context.kf.position() + velocity * dt_obs
-                fresh = visible and raw is not None and not (bridged or frozen_meas or waiting_for_feedback)
                 rejected = not continuity.observe(
-                    raw, measured_palm, other_palm, obs_seq, obs_time, velocity,
-                    predicted=predicted, fresh=fresh, ambiguous_palms=ambiguous_palms)
+                    raw, measured_palm, other_palm, obs_seq, ambiguous_at or obs_time, velocity,
+                    predicted=predicted, fresh=fresh, ambiguous_palms=ambiguous_palms,
+                    flow=bridged and visible and not frozen_meas and not waiting_for_feedback,
+                    stale=stale_observation and not waiting_for_feedback)
                 continuity.expire_blocked(t0, settings.lost_hold_frames * settings.ctrl_rate)
-                if continuity.resumed:
+                if continuity.resumed or continuity.solo_acquired:
                     context.servo_state.reset()
                     context.kf.reset()
                     context.fast_start.reset()
                     context.slow_follow.reset()
                     context.axis_q_gate.reset()
-                    anchor = depth_recovery.last_target
-                    depth_recovery.reset()
-                    depth_recovery.anchor = anchor
-                    depth_recovery.release_time = t0
+                    if continuity.solo_acquired:
+                        # Do not steer towards the previous palm or carry its
+                        # velocity, stop latch or pinch samples into this track.
+                        context.lead_gate.reset()
+                        context.static_vel_hold.reset()
+                        lateral.reset()
+                        if stop_observer is not None:
+                            stop_observer.clear()
+                        if palm_filter is not None:
+                            palm_filter.reset()
+                            if palm_brake is not None:
+                                palm_brake.reset()
+                            if flow_limit is not None:
+                                flow_limit.reset()
+                        if context.owner_gripper is not None:
+                            with context.lock:
+                                context.owner_gripper.clear_observation()
+                        depth_recovery.reset()
+                        if continuity.resumed:
+                            # Ramp the gain from the first tick at the new palm.
+                            depth_recovery.start_release(raw, t0, first_step_s=settings.ctrl_rate)
+                        solo_positioning = True
+                    else:
+                        anchor = (target_desired if settings.reversal_fast_response and continuity.return_moving
+                                  else depth_recovery.last_target)
+                        depth_recovery.reset()
+                        depth_recovery.start_release(anchor, t0)
                     target_cam = raw.copy()
                 if rejected:
                     target_cam = continuity.reference.copy() if continuity.reference is not None else None
             else:
                 continuity.reset()
+            recovery_palm = continuity.recovery_palm
             with context.lock:
-                context.observation.recovery_palm = continuity.palm if continuity.blocked else None
+                context.observation.recovery_palm = recovery_palm
                 context.observation.recovery_rival = continuity.rival_track
         identity_hold = continuity is not None and continuity.holding
+        if rings is not None:
+            selected = _wrist_target(measured_palm, other_palm, ambiguous_palms)
+        else:
+            selected = (measured_palm is not None and measured_palm.solo
+                        and other_palm is None and not ambiguous_palms)
+        target_measured = fresh and not rejected and not identity_hold and selected
 
         recovery_weight = 1.0
         if following and not rejected:
@@ -331,7 +495,11 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             waiting_for_frame = stale_observation and 0.0 <= t0 - pub_time <= settings.target_stale_s
             recovery_weight = depth_recovery.update(
                 target_cam, visible, frozen_meas, obs_seq, t0,
-                bridged=bridged, waiting_for_frame=waiting_for_frame)
+                bridged=bridged, waiting_for_frame=waiting_for_frame,
+                track=(measured_palm.visual_track if context.confirm_palm_return and target_measured
+                       and (rings is not None or measured_palm.uncontested) else None),
+                point=measured_point, stamp=obs_time,
+                first_step_s=settings.ctrl_rate if target_measured else 0.)
             if depth_recovery.holding and not was_holding:
                 # The next accepted position starts a new track with zero velocity.
                 context.kf.reset()
@@ -356,14 +524,36 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
         else:
             context.servo_state.lost_counter = 0
 
-        reliable_xy = (settings.reversal_fast_response and continuity is not None and fresh
-                       and not rejected and not depth_recovery.holding and not identity_hold
-                       and recovery_weight >= 1. and measured_point is not None and measured_palm is not None
+        # A single, measured hand always drives position feedback. Speed
+        # confidence only controls prediction, never the position error.
+        target_follow = target_measured and not depth_recovery.holding
+        reliable_xy = (settings.reversal_fast_response and continuity is not None and target_follow
+                       and recovery_weight >= 1. and measured_point is not None
                        and measured_palm.uncontested and measured_palm.visual_track is not None)
         if reliable_xy:
             lateral.update(measured_point, measured_palm, obs_seq, obs_time, target_cam[2])
         else:
             lateral.reset()
+        palm_stopped = False
+        if stop_observer is not None:
+            if reliable_xy:
+                stop_observer.update(measured_point, measured_palm.visual_track, obs_seq,
+                                     obs_time, context.servo_state.ff_moving,
+                                     pose_delay_s=0. if hw_time_used else context.palm_stop_transport_s)
+                palm_stopped = stop_observer.anchor is not None
+            elif (following and not (waiting_for_feedback or rejected or identity_hold or depth_recovery.holding)
+                  and (not visible or bridged or frozen_meas) and stop_observer.recent(t0)):
+                # A late servo tick has no new evidence. Keep the measured
+                # positions, but require two fresh observations to resume.
+                # An actual missing or estimated frame breaks the trajectory.
+                stop_observer.reset_trend(keep_samples=stale_observation
+                                          and obs_seq == stop_observer.sequence
+                                          and not (bridged or frozen_meas))
+                palm_stopped = stop_observer.anchor is not None
+            else:
+                stop_observer.clear(poses=not following)
+        moving_xy = (reliable_xy and stop_observer is not None and not palm_stopped
+                     and stop_observer.sequence == obs_seq and stop_observer.moving_xy)
         palm_input = None
         if palm_filter is not None:
             if (following and not rejected and visible and target_cam is not None and not frozen_meas and not bridged
@@ -379,6 +569,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                            and not frozen_meas and obs_seq != context.servo_state.kf_last_seq)
         lead_s = 0.0
         lateral_weight = 0.
+        image_xy_active = False
         if settings.kf_enable:
             context.servo_state.kf_rejected_now = rejected
             if not visible or frozen_meas:
@@ -393,7 +584,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.kf.q_scale = np.full(3, settings.kf_static_q_scale)
             else:
                 context.kf.q_scale = max(1.0, context.kf.q_scale * scaled_decay(
-                    settings.kf_adapt_decay, dt, settings.ctrl_rate))
+                    settings.kf_adapt_decay, dt))
             if new_kf_meas:
                 meas_time = obs_time if obs_time > 0.0 else t0
                 if context.kf.initialized:
@@ -452,19 +643,19 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.servo_state.kf_last_seq = obs_seq
 
             _kv_raw = context.kf.velocity() if context.kf.initialized else np.zeros(3)
-            lateral_position = context.kf.position()
-            lateral_weight = lateral.blend(lateral_position, _kv_raw, context.servo_state.ff_moving,
-                                            context.servo_state.hold_latch, settings.ff_max_vel)
             if frozen_meas:
-                # Original behavior: preserve lateral tracking, suppress stale depth velocity.
+                # Preserve lateral tracking, suppress stale depth velocity.
                 _kv_raw[2] = 0.0
-            # Repeated servo ticks see the same camera sample until a new frame
-            # arrives. Keep that sample rejected for its entire lifetime.
+            # A rejected linear-KF sample stays rejected between camera frames.
             if context.servo_state.kf_reject_count and obs_seq == context.servo_state.kf_last_seq:
                 context.servo_state.kf_rejected_now = True
                 if target_cam is not None:
                     age = measurement_age(t0, context.servo_state.kf_time, max_age=.25) if visible else 0.
                     target_cam = context.kf.position() + _kv_raw * age
+            target_follow = target_follow and not context.servo_state.kf_rejected_now
+            lateral_position = context.kf.position()
+            lateral_weight = lateral.blend(lateral_position, _kv_raw, context.servo_state.ff_moving,
+                                            context.fast_start.origin, settings.ff_max_vel)
             # 相机装在手腕上：KF 看到的是“手掌相对相机”的速度，
             # 机械臂自身的运动也会让静止手掌在画面里移动。静止判定
             # 必须使用扣除相机自运动后的手掌速度，否则停手后会形成
@@ -485,19 +676,41 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             if continuity is not None and not context.kf.lateral_quiet:
                 stop_speed = min(stop_speed, .025)
             _was_moving = context.servo_state.ff_moving
-            if context.servo_state.ff_moving:
+            # A measured slow drag or three consistent return frames can
+            # establish motion while the filtered velocity is still near zero.
+            moving_return = (continuity is not None and continuity.return_moving
+                             and settings.reversal_fast_response and recovery_weight < 1.
+                             and fresh and not rejected and not identity_hold and not depth_recovery.holding)
+            # Approach a newly acquired palm using position feedback only.
+            # Camera motion can look like a moving hand during this approach.
+            # A missed measurement suspends it until fresh depth is available.
+            if solo_positioning:
+                if not following or identity_hold or palm_stopped or moving_xy or moving_return:
+                    solo_positioning = False
+                elif fresh:
+                    solo_positioning = (target_follow and np.linalg.norm(context.kf.position() - target_desired)
+                                        > settings.position_deadband)
+            if palm_stopped or solo_positioning:
+                context.servo_state.ff_moving = False
+                context.servo_state.ff_exit_count = 0
+            elif (moving_xy or moving_return) and not context.servo_state.kf_rejected_now:
+                context.servo_state.ff_moving = True
+                context.servo_state.ff_exit_count = 0
+                context.servo_state.slow_palm_seq = None
+            elif context.servo_state.ff_moving:
                 if context.servo_state.confirm_slow_palm(
                         _kvn < stop_speed, obs_seq, t0,
                         visible and not frozen_meas and not context.servo_state.kf_rejected_now):
                     context.servo_state.ff_moving = False
                     context.servo_state.ff_exit_count = 0
-            elif (new_kf_meas and context.fast_start.enable and lateral_weight > .6
-                  and np.linalg.norm(_kv[:2]) > settings.ff_kf_deadband_on):
+            elif (new_kf_meas and context.fast_start.enable and lateral_weight > 0.
+                  and ((lateral_weight > .6 and np.linalg.norm(_kv[:2]) > settings.ff_kf_deadband_on)
+                       or lateral.moving_along_sweep(_kv, settings.ff_kf_deadband_off))):
                 context.servo_state.ff_moving = True
                 context.servo_state.ff_exit_count = 0
             elif _kvn > settings.ff_kf_deadband_on:
                 context.servo_state.ff_exit_count += 1
-                if context.servo_state.ff_exit_count >= settings.kf_ff_exit_frames:
+                if context.servo_state.ff_exit_count >= motion_ticks:
                     context.servo_state.ff_moving = True
                     context.servo_state.ff_exit_count = 0
             else:
@@ -506,10 +719,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             # 机械臂已在死区内连续多周期零速，但 KF 残余速度仍把
             # ff_moving 拉在 True 时，强制进入静止。否则残余目标漂移
             # 会每隔几周期推一次关节，表现为上下“点动”。
-            if (context.servo_state.ff_moving and context.servo_state.in_deadband
+            if (context.servo_state.ff_moving and context.servo_state.in_deadband and not moving_xy
                     and context.servo_state.last_joint_speed < 0.03):
                 context.servo_state.settled_frames += 1
-                if context.servo_state.settled_frames >= 8:
+                if context.servo_state.settled_frames >= settle_ticks:
                     context.servo_state.ff_moving = False
                     context.servo_state.ff_exit_count = 0
                     context.servo_state.settled_frames = 0
@@ -525,13 +738,12 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             if not context.servo_state.ff_moving:
                 context.servo_state.slow_palm_seq = None
 
-            # 额外快速通道：连续新三维观测同向位移，解除静止锁存。
-            # 原速度确认通道保持不变，静止进入条件也不变。
+            # 连续三维观测同向位移时提前恢复速度前馈。
             # 必须同时存在补偿后的真实手掌速度，避免纯相机自运动
             # 通过原始像素位移误触发快速通道。
-            if (not context.servo_state.ff_moving and context.servo_state.hold_latch is not None
-                    and new_kf_meas and not context.servo_state.kf_rejected_now
-                    and _kvn > stop_speed
+            if (not palm_stopped and not solo_positioning and not context.servo_state.ff_moving
+                    and new_kf_meas
+                    and not context.servo_state.kf_rejected_now and _kvn > stop_speed
                     and context.fast_start.update(target_cam)):
                 context.servo_state.ff_moving = True
                 context.servo_state.hold_latch = None
@@ -544,10 +756,16 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 with context.lock:
                     context.control_status["ffm"] = context.servo_state.ff_moving
 
-            if context.servo_state.ff_moving:
+            # Track displacement independently of the stationary lock. The same
+            # tracked palm may remain visible when another hand enters the frame.
+            if context.servo_state.ff_moving or (target_follow and solo_positioning):
+                context.fast_start.reset()
+            elif context.kf.initialized and context.fast_start.origin is None:
+                context.fast_start.reset(target_cam if target_cam is not None else context.kf.position())
+
+            if context.servo_state.ff_moving or target_follow:
                 context.servo_state.hold_latch = None
                 context.servo_state.hold_world = None
-                context.fast_start.reset()
                 context.slow_follow.reset()
                 context.servo_state.slow_active = False
             elif context.kf.initialized:
@@ -556,8 +774,6 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     # 在控制线程拿到 FK 位姿后建立（见控制段）。
                     context.servo_state.hold_latch = context.kf.position().copy()
                     context.servo_state.hold_world = None
-                    context.fast_start.reset(target_cam if target_cam is not None
-                                     else context.kf.position())
                     context.slow_follow.reset()
                     context.servo_state.slow_active = False
                 elif context.servo_state.kf_rejected_now:
@@ -635,10 +851,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 now_target = lateral_position + _kv_raw * age_s
                 lead_error_now = float(np.linalg.norm(
                     now_target - np.array([0.0, 0.0, context.desired_depth])))
-                if context.servo_state.hold_latch is not None:
-                    # 静止时只撤销前馈和额外 lead。这里先给实时滤波
-                    # 目标作为退路；控制段会用世界系 hold_world 投影
-                    # 覆盖它，避免位置环追相机系噪声。
+                if (context.servo_state.hold_latch is not None or
+                        (target_follow and (not context.servo_state.ff_moving
+                                          or context.servo_state.slow_palm_seq is not None))):
+                    # 单手减速时只撤销额外预测，保留实时位置纠偏。
                     context.lead_gate.reset()
                     lead_s = 0.0
                     target_cam = now_target
@@ -660,6 +876,35 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     lead_s = lead_raw_s * context.servo_state.lead_weight_now
                     target_cam = now_target + _kv_raw * lead_s
 
+        # Only a measured target palm may confirm a new movement. In particular
+        # repeated servo ticks, KF predictions and optical flow cannot vote.
+        ring_valid = False
+        ring_error = None
+        chase = chase_target = 0.
+        if rings is not None:
+            now = time.monotonic()
+            ring_valid = (target_follow and measured_point is not None and measured_point[2] > 0.
+                          and np.isfinite(measured_point).all()
+                          and 0 <= now - obs_time <= wrist_max_age)
+            if ring_valid:
+                ray = np.asarray(measured_point[:2]) / measured_point[2]
+                # PalmIdentity stores both coordinates in image-width units.
+                height = measured_palm.image_height
+                frame_xy = (measured_palm.xy[0], measured_palm.xy[1] / height) if height else None
+                # Use the existing depth window only for the fast-start vote.
+                # Apply the full freshness limit to the oldest vote as well.
+                if depth_window and depth_window[0][1] < max(wrist_started_at, now - wrist_max_age):
+                    depth_window = ()
+                rings.update(ray, measured_palm.visual_track, obs_seq, obs_time, frame_xy=frame_xy,
+                             depth_window=depth_window)
+            elif (following and (not visible or bridged) and not stale_observation
+                  and not (waiting_for_feedback or identity_hold or depth_recovery.holding
+                           or frozen_meas or ambiguous_palms or other_palm is not None
+                           or context.servo_state.kf_rejected_now or frame_fields.get('hand_mode') == 'selecting')):
+                rings.miss(now)
+            else:
+                rings.reset()
+
         if following and not waiting_for_feedback and target_cam is not None and (
                 identity_hold or depth_recovery.holding or context.servo_state.lost_counter <= settings.lost_hold_frames):
             try:
@@ -671,8 +916,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.robot, kinematic_joints)
                 actual_tcp = tcp_pos
                 if context.table_safety_enabled:
-                    actual_tcp, _, _ = context.compute_tcp_fk_and_jacobian(
-                        context.robot, table_feedback['actual'])
+                    if feedback_tcp is None:
+                        feedback_tcp, _, _ = context.compute_tcp_fk_and_jacobian(
+                            context.robot, table_feedback['actual'])
+                    actual_tcp = feedback_tcp
                     _, below_floor = limit_downward_velocity(0.0, tcp_pos[2], actual_tcp[2])
                     if below_floor:
                         with context.lock:
@@ -688,16 +935,19 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.control_status["tcp"] = tcp_pos.round(3).tolist()
 
                 tcp_radius = float(np.hypot(tcp_pos[0], tcp_pos[1]))
-                if (np.any(tcp_pos < settings.workspace_min - 0.05)
-                        or np.any(tcp_pos > settings.workspace_max + 0.05)
-                        or tcp_radius > settings.workspace_radius + 0.05):
-                    context.pause_outside_workspace(context.robot, context.lock, context.control, context.control_status, tcp_pos)
+                # Check measured as well as commanded pose before allowing sliding.
+                positions = (tcp_pos, actual_tcp) if context.boundary_home_speed > 0 else (tcp_pos,)
+                outside = next((p for p in positions if not np.all(np.isfinite(p))
+                                or np.any(p < settings.workspace_min - .05)
+                                or np.any(p > settings.workspace_max + .05)
+                                or np.hypot(p[0], p[1]) > settings.workspace_radius + .05), None)
+                if outside is not None:
+                    context.pause_outside_workspace(context.robot, context.lock, context.control,
+                                                    context.control_status, outside)
                     continue
 
-                # ── 静止世界系目标 ─────────────────────────────
-                # 静止时把掌心锁在世界系：位置环不再追相机系噪声或
-                # 随机械臂自运动漂移的画面点。慢拖在 world_obs 上确认，
-                # 只会以受限速度迁移 hold_world，跟手性不靠相机系噪声。
+                # 有效单手使用实时掌心位置。其他路径仍可锁住世界系目标，
+                # 并通过慢拖判断以受限速度迁移 hold_world。
                 if (context.t_tcp_camera is not None and context.servo_state.hold_latch is not None):
                     if context.servo_state.hold_world is None:
                         world_hold = camera_point_to_world(
@@ -741,25 +991,46 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     and not context.servo_state.kf_rejected_now)
                 pos_err_cam = target_cam - target_desired
                 pos_err_norm = float(np.linalg.norm(pos_err_cam))
-                # Keep lateral motion continuous through image centre. Range and
-                # orientation retain their existing deadbands.
+                gains = context.lambda_gain_xyz
+                joint_cap = settings.max_vel_joint
+                alpha = settings.smooth_alpha
+                accel_cap = settings.max_accel
                 crossing = (reliable_xy and context.servo_state.ff_moving
-                            and np.linalg.norm(_kv[:2]) > stop_speed)
-                if context.servo_state.in_deadband:
+                            and (moving_xy or np.linalg.norm(_kv[:2]) > stop_speed))
+                if rings is not None:
+                    # Use higher response only far from the centre. The slow
+                    # profile, stale feedback and large joint lag retain the
+                    # original ramp. Never exceed a lower configured limit.
+                    now = time.monotonic()
+                    chase_target = rings.chase_weight(context.max_vel_cart, table_feedback, now)
+                    chase = smooth_chase(last_chase, chase_target, motion_dt)
+                    joint_cap = min(joint_cap, 1.15 + .25 * chase)
+                    alpha = min(alpha, .32 + .12 * chase)
+                    accel_cap = min(accel_cap, 1.4 + .7 * chase)
+                    near_gains = np.minimum(gains, 1.9)
+                    gains = near_gains + (gains - near_gains) * chase
+                    context.servo_state.in_deadband = not rings.tracking
+                    pos_err_cam = (rings.wrist_error(observed_target[2], context.desired_depth,
+                                                     settings.position_deadband, now, chase=chase)
+                                   if ring_valid else np.zeros(3))
+                    ring_error = pos_err_cam if ring_valid and rings.tracking else None
+                    pos_err_norm = float(np.linalg.norm(pos_err_cam))
+                elif context.servo_state.in_deadband:
                     if pos_err_norm > settings.position_deadband * settings.deadband_hysteresis:
                         context.servo_state.in_deadband = False
                 elif pos_err_norm < settings.position_deadband:
                     context.servo_state.in_deadband = True
+                position_velocity = settings.servo_direction * gains * pos_err_cam
                 v_cam = np.zeros(6)
                 if not context.servo_state.in_deadband:
-                    v_cam[:3] = settings.servo_direction * context.lambda_gain_xyz * pos_err_cam
+                    v_cam[:3] = position_velocity
                 elif crossing:
-                    v_cam[:2] = settings.servo_direction * context.lambda_gain_xyz[:2] * pos_err_cam[:2]
+                    v_cam[:2] = position_velocity[:2]
 
                 context.servo_state.ff_taper_now = settings.ff_taper_dist
                 context.servo_state.ff_approach_speed = 0.0
                 context.servo_state.ff_scale_now = 0.0
-                if settings.vel_feedforward > 0.0:
+                if rings is None and settings.vel_feedforward > 0.0:
                     if not settings.kf_enable and context.servo_state.prev_target_cam is not None:
                         if np.linalg.norm(target_cam - context.servo_state.prev_target_cam) < 0.06:
                             tv = (target_cam - context.servo_state.prev_target_cam) / dt
@@ -782,15 +1053,54 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                         if not context.servo_state.in_deadband:
                             v_cam[2] += ff_scale * feed[2]
 
-                # 静止时保持当前机械臂位姿：不再追世界系掌心点做
-                # “对中/补距离”运动。手掌停住后目标立即冻结，避免
-                # 残余目标漂移或慢慢对中造成肉眼可见的小幅晃动。
+                # 单手实测有效时，即使正在确认停手，死区外仍按位置误差跟随。
                 if context.servo_state.hold_latch is not None or context.servo_state.slow_palm_seq is not None:
-                    v_cam[:3] = 0.0
+                    if not target_follow:
+                        v_cam[:3] = 0.0
+                elif (reliable_xy and settings.vel_feedforward > 0. and context.servo_state.ff_moving
+                      and not context.servo_state.kf_rejected_now
+                      and (not context.servo_state.in_deadband or crossing)):
+                    image_xy_active = lateral.correct_xy(
+                        v_cam[:2], context.kf.position()[2], settings.servo_direction * context.lambda_gain_xyz[:2],
+                        settings.vel_feedforward, settings.ff_min_speed, settings.ff_max_vel)
+
+                # The wrist catching a stopped palm can look like a fast reversal.
+                # Keep braking until the next tick could reverse the command, then
+                # use position feedback alone if the measured palm stayed put.
+                max_reverse_step = settings.max_accel * dt * settings.reversal_accel_boost
+                if (lateral_weight > 0. and not moving_xy and context.servo_state.ff_moving
+                        and stop_observer is not None
+                        and (v_cam[:2] @ pos_err_cam[:2]) * settings.servo_direction < 0.
+                        and np.linalg.norm(context.servo_state.prev_cmd_vel[:2]) <= max_reverse_step
+                        and stop_observer.quiet_during_sweep(obs_seq)):
+                    v_cam[:2] = 0. if context.servo_state.in_deadband else position_velocity[:2]
+                    image_xy_active = False
+
+                # On a slow restart the filtered centre may still lie on the
+                # old side. Suppress that short counter-command inside the deadband.
+                if (moving_xy and context.servo_state.in_deadband and not image_xy_active
+                        and stop_observer.opposes_restart(v_cam[:2], obs_time, settings.servo_direction)):
+                    v_cam[:2] = 0.
 
                 v_cam *= recovery_weight
                 ori_err = compute_orientation_error(tcp_rot, context.desired_rotation)
-                v_cam[:3] = context.max_vel_cart * np.tanh(v_cam[:3] / context.max_vel_cart)
+                soft = context.max_vel_cart * np.tanh(v_cam[:3] / context.max_vel_cart)
+                if rings is not None and chase and (rings.edge or high_speed):
+                    # Ease the soft saturation earlier in the image plane on
+                    # fast profiles. Keep the depth response and hard caps.
+                    bounded = limit_norm(v_cam[:3], context.max_vel_cart)
+                    xy_weight = rings.edge + .5 * high_speed * (1. - rings.edge)
+                    soft[:2] += chase * xy_weight * (bounded[:2] - soft[:2])
+                    soft[2] += chase * rings.edge * (bounded[2] - soft[2])
+                v_cam[:3] = soft
+                if trajectory is not None:
+                    v_cam[:3] = limit_norm(v_cam[:3], context.max_vel_cart)
+                    if not visible:
+                        # Decelerate on a missed frame instead of pursuing the last
+                        # offset at full speed until the observation watchdog fires.
+                        v_cam[:3] = 0.
+                    elif frozen_meas:
+                        v_cam[2] = 0.
                 v_cam[:3] *= min(brake_scale, flow_scale)
 
                 reach_r = float(np.hypot(tcp_pos[0], tcp_pos[1]))
@@ -810,11 +1120,21 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                                  * min(1.0, dt / settings.reach_att_tau))
                 v_cam[:3] *= context.servo_state.reach_att
 
-                angular_world = (settings.k_orientation * ori_err
-                                 if np.linalg.norm(ori_err) > settings.orientation_deadband
-                                 else np.zeros(3))
+                ori_angle = float(np.linalg.norm(ori_err))
+                if rings is not None:
+                    ori_weight = wrist_orientation_weight(ori_angle, settings.orientation_deadband)
+                else:
+                    ori_weight = float(ori_angle > settings.orientation_deadband)
+                angular_world = settings.k_orientation * ori_weight * ori_err
                 angular_world = np.clip(angular_world, -settings.max_vel_angular, settings.max_vel_angular)
                 angular_world *= recovery_weight
+                if rings is not None:
+                    before_step = context.servo_state.prev_cmd_vel.copy()
+                if rings is not None and not rings.tracking:
+                    angular_world.fill(0.)
+                    # Brake in joint space only, without any queued feed-forward.
+                    context.servo_state.actual_velocity.fill(0.)
+                    context.servo_state.prev_cmd_vel.fill(0.)
 
                 target_reversing = (np.dot(v_cam[:3], context.servo_state.prev_cmd_vel) < 0)
                 if (settings.reversal_fast_response
@@ -823,14 +1143,13 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     # 换向顿挫）；保留少量旧方向惯性，让 EMA 平滑穿零。
                     context.servo_state.actual_velocity[:3] *= settings.reversal_residual_scale
                 context.servo_state.actual_velocity += ((v_cam - context.servo_state.actual_velocity)
-                                       * scaled_alpha(settings.smooth_alpha, dt, settings.ctrl_rate))
+                                       * scaled_alpha(alpha, motion_dt))
 
                 dv_cmd = context.servo_state.actual_velocity[:3] - context.servo_state.prev_cmd_vel
-                accel_cap = settings.max_accel
                 if target_reversing or np.dot(
                         context.servo_state.actual_velocity[:3], context.servo_state.prev_cmd_vel) < 0:
                     accel_cap *= settings.reversal_accel_boost
-                max_dv = accel_cap * dt
+                max_dv = accel_cap * motion_dt
                 dv_norm = float(np.linalg.norm(dv_cmd))
                 if dv_norm > max_dv:
                     context.servo_state.actual_velocity[:3] = (context.servo_state.prev_cmd_vel
@@ -841,7 +1160,7 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 context.servo_state.actual_velocity, context.servo_state.static_hold_now = context.static_vel_hold.update(
                     context.servo_state.actual_velocity,
                     stationary=(not context.servo_state.ff_moving
-                                and context.servo_state.hold_latch is not None),
+                                and (target_follow or context.servo_state.hold_latch is not None)),
                     in_deadband=context.servo_state.in_deadband,
                     enabled=settings.static_vel_hold_enable)
                 if context.servo_state.static_hold_now:
@@ -870,31 +1189,42 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     approaching_table = v_world[2] < 0 and min(tcp_pos[2], actual_tcp[2]) <= TABLE_HOME_HEIGHT_M
                     v_world[2], _ = limit_downward_velocity(v_world[2], tcp_pos[2], actual_tcp[2])
 
-                early_wall = ''
-                if context.boundary_home_speed > 0 and context.table_safety_enabled:
-                    scale, early_wall = workspace_braking(tcp_pos, actual_tcp, v_world[:3], settings)
-                    v_world *= scale
-                wall_touch = False
-                for ax in range(3):
-                    if tcp_pos[ax] <= settings.workspace_min[ax] and v_world[ax] < 0:
-                        v_world[ax] = 0.0
-                        wall_touch = True
-                    elif tcp_pos[ax] >= settings.workspace_max[ax] and v_world[ax] > 0:
-                        v_world[ax] = 0.0
-                        wall_touch = True
-                # 70% 臂展水平径向软墙：只削 X/Y 继续向外的分量，保留
-                # 切向、向内及 Z 运动；避免三维球墙在高姿态过度压缩空间。
-                v_world[:3], radial_touch = horizontal_radial_soft_wall(
-                    tcp_pos, v_world[:3], settings.workspace_radius)
-                wall_touch = wall_touch or radial_touch
-                if (context.boundary_home_speed > 0 and context.table_safety_enabled
-                        and visible and not frozen_meas and not bridged and not depth_recovery.holding and not rejected
-                        and (wall_touch or early_wall or approaching_table)):
-                    reason = '接近桌面下限' if approaching_table else f'到达工作区外沿 {early_wall}'.rstrip()
-                    return_at_boundary(context, settings, reason)
-                    reset_after_home = True
-                    next_deadline = time.monotonic()
-                    continue
+                limits = []
+                if (context.boundary_home_speed > 0 or trajectory is not None) and context.table_safety_enabled:
+                    if (context.boundary_home_speed > 0 and approaching_table and visible and not frozen_meas and not bridged
+                            and not depth_recovery.holding and not rejected):
+                        return_at_boundary(context, settings, '接近桌面下限')
+                        reset_after_home = True
+                        next_deadline = time.monotonic()
+                        continue
+
+                    limits = workspace_limits(tcp_pos, actual_tcp, v_world[:3], settings)
+                    wall_touch = False
+                    if limits:
+                        clipped = project_velocity(v_world[:3], limits)
+                        removed = v_world[:3] - clipped
+                        wall_touch = bool(np.any(removed))
+                        if wall_touch:
+                            # Discard blocked outward momentum in both camera filters
+                            # so reversal need not unwind a stored velocity first.
+                            camera_delta = context.t_tcp_camera[:3, :3].T @ (tcp_rot.T @ removed)
+                            context.servo_state.actual_velocity[:3] -= camera_delta
+                            context.servo_state.prev_cmd_vel[:] -= camera_delta
+                        v_world[:3] = clipped
+                        # Joint projection must not undo the table's downward limit.
+                        if min(tcp_pos[2], actual_tcp[2]) < SLOWDOWN_HEIGHT_M:
+                            limits.append((np.array([0., 0., -1.]), max(0., -v_world[2])))
+                else:
+                    # Other camera profiles keep their existing edge behavior.
+                    wall_touch = False
+                    for ax in range(3):
+                        if ((tcp_pos[ax] <= settings.workspace_min[ax] and v_world[ax] < 0)
+                                or (tcp_pos[ax] >= settings.workspace_max[ax] and v_world[ax] > 0)):
+                            v_world[ax] = 0.
+                            wall_touch = True
+                    v_world[:3], radial_touch = horizontal_radial_soft_wall(
+                        tcp_pos, v_world[:3], settings.workspace_radius)
+                    wall_touch = wall_touch or radial_touch
                 context.servo_state.near_wall = bool(
                     np.any(tcp_pos < settings.workspace_min + 0.05)
                     or np.any(tcp_pos > settings.workspace_max - 0.05)
@@ -909,19 +1239,12 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     damping = settings.damping_base
 
                 joint_vel = compute_damped_pseudoinverse(J_robot, damping) @ v_world
-                joint_vel = np.clip(joint_vel, -settings.max_vel_joint, settings.max_vel_joint)
+                joint_vel = np.clip(joint_vel, -joint_cap, joint_cap)
+                if limits:
+                    joint_vel = constrain_joint_velocity(joint_vel, J_robot, limits, joint_cap)
                 if (context.servo_state.in_deadband and not crossing and not easing and
-                        np.linalg.norm(ori_err) <= settings.orientation_deadband):
+                        ori_angle <= settings.orientation_deadband):
                     joint_vel[:] = 0.0
-                joint_vel = context.apply_stationary_joint_hold(
-                    context.robot, context.stationary_joint_hold or depth_recovery.holding or identity_hold,
-                    (context.servo_state.hold_latch is not None and not easing) or depth_recovery.holding or identity_hold,
-                    context.stationary_joint_hold_active, joint_vel)
-                if context.stationary_joint_hold_active[0]:
-                    context.servo_state.actual_velocity[:] = 0.0
-                    context.servo_state.prev_cmd_vel[:] = 0.0
-                context.servo_state.last_joint_speed = float(np.linalg.norm(joint_vel))
-
                 # 用适配层内部下发角（含 200Hz 斜坡）的差分估计本周
                 # 实际相机 twist，下一周期从 KF 观测速度中扣除。
                 # 这比直接用期望 joint_vel 更接近真实 deceleration：
@@ -943,16 +1266,83 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.servo_state.prev_camera_twist[:] = 0.0
                 context.servo_state.prev_command_joints = current_joints.copy()
 
-                context.robot.joint_vel_cmd(joint_vel)
-                qd_cmd_log = joint_vel
+                # Recheck the observation and commit the SDK memory target
+                # under one lock. FK/IK and all hardware reads stay outside.
+                with (context.lock if rings is not None else nullcontext()):
+                    if rings is not None and ring_valid:
+                        current = context.observation
+                        latest = current.measured_palm
+                        now = time.monotonic()
+                        if (not context.control.following or context.control.quit_requested.is_set()
+                                or not 0 <= now - obs_time <= wrist_max_age
+                                or current.frozen or current.ambiguous_palms):
+                            rings.reset()
+                            ring_valid = False
+                        elif current.bridged or not current.visible:
+                            rings.miss(now)
+                            ring_valid = False
+                        elif (not _wrist_target(latest, current.other_palm, current.ambiguous_palms)
+                              or latest.visual_track is not measured_palm.visual_track):
+                            rings.reset()
+                            ring_valid = False
+                        elif current.sequence != obs_seq:
+                            # A continuous, newer measurement wins the current
+                            # slot. Don't advance either ramp for the discarded step.
+                            if (not retrying and current.sequence == obs_seq + 1 and current.measured_point is not None
+                                    and obs_time < current.observed_at <= now
+                                    and current.measured_point[2] > 0. and np.isfinite(current.measured_point).all()):
+                                context.servo_state.actual_velocity[:3] = before_step
+                                context.servo_state.prev_cmd_vel[:] = before_step
+                                discarded_step = (t0, dt)
+                                next_deadline = max(t0, next_deadline - settings.ctrl_rate)
+                                continue
+                            rings.reset()
+                            ring_valid = False
+                    protective_hold = depth_recovery.holding or identity_hold or (rings is not None and not ring_valid)
+                    hold_enabled = (not target_follow and
+                                    (context.stationary_joint_hold or context.allow_new_palm_position))
+                    joint_vel = context.apply_stationary_joint_hold(
+                        context.robot, hold_enabled or protective_hold,
+                        (context.servo_state.hold_latch is not None and not easing) or protective_hold,
+                        context.stationary_joint_hold_active, joint_vel)
+                    if trajectory is not None:
+                        if context.stationary_joint_hold_active[0] or protective_hold:
+                            trajectory.reset()
+                            joint_vel.fill(0.)
+                        else:
+                            down_cap = trajectory_downward_cap(v_world[2], tcp_pos[2], actual_tcp[2])
+                            if down_cap < context.max_vel_cart or min(tcp_pos[2], actual_tcp[2]) <= SLOWDOWN_HEIGHT_M:
+                                limits.append((np.array([0., 0., -1.]), down_cap))
+                            joint_vel = trajectory.update(joint_vel, motion_dt, J_robot, limits,
+                                                          settings.max_vel_joint, context.max_vel_cart)
+                            trajectory_height_log = min(tcp_pos[2], actual_tcp[2])
+                            orientation_log = math.degrees(ori_angle)
+                    if context.stationary_joint_hold_active[0]:
+                        context.servo_state.actual_velocity[:] = 0.0
+                        context.servo_state.prev_cmd_vel[:] = 0.0
+                    context.servo_state.last_joint_speed = float(np.linalg.norm(joint_vel))
+
+                    if rings is not None and not rings.tracking and not np.any(joint_vel):
+                        if not context.stationary_joint_hold_active[0]:
+                            context.robot.hold()
+                    else:
+                        context.robot.joint_vel_cmd(joint_vel)
+                    qd_cmd_log = joint_vel
                 with context.lock:
                     context.control_status["joint_speed"] = float(np.linalg.norm(joint_vel))
                     _status = "贴墙滑动中" if wall_touch else ""
-                    if identity_hold:
-                        _status = ("手掌身份不确定，保持中，等待原手" if continuity.identity_conflict else
-                                   "EKF 连续跳变，保持中，等待原手")
-                    elif depth_recovery.holding:
-                        if context.allow_new_palm_position:
+                    if rings is not None and not ring_valid and not depth_recovery.holding:
+                        _status = _wrist_hold_reason(
+                            frame_fields, visible=visible, bridged=bridged,
+                            multiple=bool(ambiguous_palms or other_palm is not None))
+                    elif identity_hold and (ambiguous_palms or fresh or frame_fields.get('hand_mode') == 'selecting'):
+                        _status = "目标不明确，保持中，请只显示一只手"
+                    elif identity_hold and not visible and frame_fields.get('hand_source') != 'rgb':
+                        _status = "手掌丢失，保持位置"
+                    elif depth_recovery.holding or identity_hold:
+                        if context.confirm_palm_return:
+                            _status = "深度跳变，保持中，等待目标手连续 3 帧实测"
+                        elif context.allow_new_palm_position:
                             _status = "深度暂不可用，等待下一帧实测掌心"
                         else:
                             _status = (f"深度跳变，保持中，请将手移回原处或在画面中央约{context.desired_depth * 100:g}厘米处停稳"
@@ -963,6 +1353,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                     context.control_status["error"] = _status
                     context.control_status["active"] = True
 
+            except J5Fault:
+                raise  # Latch a failed boundary return in run_servo_loop.
             except Exception as exc:
                 context.robot.hold()
                 context.servo_state.prev_camera_twist[:] = 0.0
@@ -978,6 +1370,8 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                         f'伺服异常，已暂停: {exc}' if context.table_safety_enabled else str(exc))
                     context.control_status["active"] = False
         else:
+            if trajectory is not None:
+                trajectory.reset()
             context.stationary_joint_hold_active[0] = False
             context.servo_state.reset()
             context.kf.reset()
@@ -991,19 +1385,31 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 context.control_status["active"] = False
                 if following and waiting_for_feedback:
                     context.control_status["error"] = "等待关节反馈，保持位置"
+                elif following and rings is not None:
+                    context.control_status["error"] = _wrist_hold_reason(
+                        frame_fields, visible=visible, bridged=bridged,
+                        multiple=bool(ambiguous_palms or other_palm is not None))
                 elif following and context.servo_state.lost_counter > settings.lost_hold_frames:
                     context.control_status["error"] = "手掌丢失，保持位置"
 
-        elapsed = time.monotonic() - t0
+        elapsed = time.monotonic() - cycle_start
         with context.lock:
+            if rings is not None:
+                _check_empty_scene(context, waiting_for_feedback)
+                following = following and context.control.following
+                # A discarded IK calculation never reaches this point. Advance
+                # the ramp just once for the command that was actually sent.
+                last_chase = chase if following and ring_valid and rings.tracking else 0.
             if not context.control.following:
                 motion_mode = 'paused'
+            elif rings is not None and ring_valid and not rings.tracking and not context.control_status["joint_speed"]:
+                motion_mode = rings.mode
             elif (not context.control_status["active"] or not context.control_status["joint_speed"]):
                 motion_mode = 'hold'
             else:
                 motion_mode = 'following'
             context.control_status["motion_mode"] = motion_mode
-            context.control_status["ctrl_dt_ms"] = dt * 1000.0
+            context.control_status["ctrl_dt_ms"] = cycle_dt * 1000.0
             context.control_status["ctrl_work_ms"] = elapsed * 1000.0
             context.control_status["ctrl_overruns"] = (
                 context.control_status.get("ctrl_overruns", 0)
@@ -1032,8 +1438,12 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 allowed = (following and context.control.following and not context.control.servo_failed
                            and not context.control.returning_home and not waiting_for_feedback
                            and context.observation.pinch_sequence == pinch_sequence and pinch_sample is not None
-                           and 0 <= time.monotonic() - pinch_sample[0] <= settings.target_stale_s and continuity is not None
-                           and continuity.permits_pinch(pinch_sample[1], fresh=fresh, rejected=rejected))
+                           and 0 <= time.monotonic() - pinch_sample[0] <= settings.target_stale_s
+                           and ((context.confirm_palm_return and target_follow and measured_palm.solo
+                                 and (ring_valid if rings is not None else measured_palm.uncontested)
+                                 and pinch_sample[1] is measured_palm and not context.servo_state.kf_rejected_now)
+                                or (continuity is not None and continuity.permits_pinch(
+                                    pinch_sample[1], fresh=fresh, rejected=rejected))))
                 if allowed:
                     _, _, pinch_px, landmarks, world = pinch_sample
                     if mapper.update_from_hand(pinch_px, landmarks, world):
@@ -1052,24 +1462,29 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
             kv_log = _kv_raw if settings.kf_enable else _zero3
             with context.lock:
                 status_snapshot = dict(context.control_status)
-                processing_ms = context.observation.processing_ms
-            feedback = (context.feedback_sampler.snapshot()
-                        if context.feedback_sampler is not None else None)
-            feedback_age = feedback_age_ms(
-                feedback, time.monotonic(),
-                feedback.get("rate_hz", context.feedback_hz) if feedback else context.feedback_hz)
-            feedback_fresh = feedback_age is not None
             q_scale_log = np.asarray(context.kf.q_scale, dtype=np.float64)
             if q_scale_log.ndim == 0:
                 q_scale_log = np.full(3, float(q_scale_log))
             row = {
                 **frame_fields, "motion_mode": motion_mode,
+                "ring_chase": chase if ring_valid else 0.,
+                "ring_chase_target": chase_target if ring_valid else 0.,
+                "trajectory_height_m": trajectory_height_log,
+                "trajectory_projection_rad_s": (trajectory.projection_delta
+                                                if trajectory is not None and qd_cmd_log is not None else ""),
+                "wrist_orientation_error_deg": orientation_log,
+                "ring_edge": rings.edge if ring_valid and rings.tracking else 0.,
+                "ring_error_xy_m": (float(np.linalg.norm(ring_error[:2]))
+                                    if ring_valid and ring_error is not None else ""),
+                "ring_owner_matched": int(ring_valid and measured_palm.matched_owner),
                 "identity_decision": (continuity.decision if continuity and following else ""),
+                "identity_owner_similarity": (continuity.owner_similarity if continuity and following else None),
+                "identity_return_moving": (int(continuity.return_moving) if continuity and following else ""),
                 "identity_reject_count": continuity.rejected if continuity and following else "",
                 "identity_age_ms": (max(0., t0 - continuity.stamp) * 1000.
                                     if continuity and following and continuity.stamp is not None else ""),
                 "identity_match_count": continuity.match_count if continuity and following else "",
-                "host_time": f"{t0:.6f}", "dt_s": f"{dt:.6f}",
+                "host_time": f"{t0:.6f}", "dt_s": f"{cycle_dt:.6f}", "recomputed": int(retrying),
                 "obs_time": obs_time if visible else "",
                 "obs_bridged": int(bridged),
                 "obs_stale": int(stale_observation),
@@ -1077,7 +1492,10 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 "following": int(following), "visible": int(visible),
                 "frozen": int(frozen_meas), "kf_valid": int(context.kf.initialized),
                 "ff_moving": int(context.servo_state.ff_moving),
-                "hold_latch": int(context.servo_state.hold_latch is not None),
+                "hold_latch": int(context.servo_state.hold_latch is not None or
+                                  (rings is not None and motion_mode in ('hold', 'standby', 'confirming'))),
+                "solo_follow": int(target_follow and measured_palm.solo),
+                "in_deadband": int(context.servo_state.in_deadband),
                 "slow_active": int(context.servo_state.slow_active),
                 "static_hold": int(context.servo_state.static_hold_now),
                 "lead_weight": context.servo_state.lead_weight_now,
@@ -1093,19 +1511,13 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 "ff_approach_speed": context.servo_state.ff_approach_speed,
                 "ff_scale": context.servo_state.ff_scale_now,
                 "lateral_weight": lateral_weight,
+                "image_xy_active": int(image_xy_active),
+                "palm_stopped": int(palm_stopped),
+                "palm_moving_xy": int(moving_xy),
+                "stop_score": stop_observer.score if stop_observer is not None else None,
                 "lateral_reversing": int(lateral.reversing),
                 "palm_brake_scale": brake_scale,
                 "optical_flow_speed_scale": flow_scale,
-                "fb_valid": int(feedback_fresh),
-                "fb_time": (f"{feedback['time']:.6f}"
-                            if feedback_fresh else ""),
-                "fb_age_ms": feedback_age if feedback_fresh else "",
-                "fb_read_ms": feedback["read_ms"] if feedback_fresh else "",
-                "fb_source": feedback.get('source', '') if feedback else '',
-                "fb_rate_hz": feedback.get("rate_hz", context.feedback_hz) if feedback_fresh else "",
-                "tracking_err_max": (float(np.max(np.abs(
-                    feedback["actual"] - feedback["command"])))
-                    if feedback_fresh else ""),
                 "error_norm": (float(np.linalg.norm(
                     target_cam - np.array([0.0, 0.0, context.desired_depth])))
                     if target_cam is not None else ""),
@@ -1122,25 +1534,156 @@ def _run_servo_loop(context: ServoContext, settings: ServoSettings):
                 row[f"palm_input_{'xyz'[axis]}"] = palm_input[axis] if palm_input is not None else ""
                 row[f"obs_{'xyz'[axis]}"] = observed_target[axis] if visible and observed_target is not None else ""
                 row[f"target_{'xyz'[axis]}"] = target_values[axis]
-            if q_cmd_log is None:
-                q_cmd_log = context.robot.get_command_pos()  # 仅读内存，待机时也记录当前指令
-            motor_velocity = feedback.get("motor_velocity") if feedback_fresh else None
-            for joint in range(6):
-                row[f"qd_cmd_rad_s_{joint + 1}"] = qd_cmd_log[joint] if qd_cmd_log is not None else ""
-                row[f"qd_motor_rad_s_{joint + 1}"] = motor_velocity[joint] if motor_velocity is not None else ""
-                row[f"q_cmd_{joint + 1}"] = q_cmd_log[joint]
-                row[f"q_act_{joint + 1}"] = (
-                    feedback["actual"][joint] if feedback_fresh else "")
-                row[f"q_fb_cmd_{joint + 1}"] = (
-                    feedback["command"][joint] if feedback_fresh else "")
-            row.update(gripper_command_fields(context.robot, *context.gripper_bounds))
-            if context.diag_recorder is not None:
-                context.diag_recorder.log(row)
-            if publish_live:
-                context.live_publisher.offer(row)
-        delay = next_deadline - time.monotonic()
-        if delay > 0:
-            context.stop_ctrl.wait(delay)
+            _publish_row(context, row, q_cmd_log, qd_cmd_log, publish_live)
+        next_deadline = _wait_cycle(context, next_deadline)
+
+
+def _wait_cycle(context, next_deadline):
+    delay = next_deadline - time.monotonic()
+    if delay > 0:
+        context.stop_ctrl.wait(delay)
+        return next_deadline
+    # 超时后从当前时刻重新排期，不为补周期而连续空转。
+    return time.monotonic()
+
+
+def _freeze_gripper(robot, mapper):
+    # Stop an unfinished J7 ramp at the SDK's current command, not its old goal.
+    commanded = robot.get_gripper_command_deg()
+    if not np.isfinite(commanded):
+        raise ValueError('夹爪指令无效')
+    robot.set_gripper_deg(commanded)
+    mapper.clear_observation()
+    mapper.last_sent = mapper.smoothed = commanded
+    if mapper.filter_mode == 'one_euro':
+        mapper.euro_filter.reset()
+        mapper.euro_filter(commanded)
+
+
+def _planar_tick(context, settings, t0, dt, following, just_started, feedback,
+                 waiting_for_feedback, sample, visible, sequence, stamp, frame_fields, *, can_retry, cycle_start):
+    """Return True only when a newer, continuous sample needs immediate recomputation."""
+    planar = context.planar
+    ready = fresh_frame = False
+    was_anchored = planar.pose is not None
+    message = ''
+    velocity = None
+    try:
+        if following and not planar.page_active():
+            raise ValueError('控制页面心跳超时')
+        if not following or just_started or waiting_for_feedback:
+            planar.reset()
+            planar.last_sequence = sequence  # Discard everything captured before Start.
+            if following:
+                message = '等待关节反馈，保持位置' if waiting_for_feedback else '等待单手定位'
         else:
-            # 超时后从当前时刻重新排期，不为补周期而连续空转。
-            next_deadline = time.monotonic()
+            ready, fresh_frame = planar.observe(sample if visible else None, sequence, stamp,
+                                                time.monotonic(), settings.target_stale_s)
+            if ready:
+                previous = planar.ramp.previous.copy()
+                velocity = planar.velocity(context, settings, feedback, min(dt, 3 * settings.ctrl_rate))
+            else:
+                message = frame_fields.get('depth_status') or ('等待单手定位' if visible else '手掌丢失，保持位置')
+    except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
+        with context.lock:
+            context.control.following = False
+            context.control.gesture_start_allowed = False
+            context.control_status['error'] = f'{exc}，已暂停'
+        following = ready = False
+        planar.reset()
+
+    with context.lock:
+        # Do not lose the anchor just because the next image arrived during IK.
+        # A gap, a new track or any invalid frame still preempts this step.
+        obs = context.observation
+        now = time.monotonic()
+        same_frame = obs.sequence == sequence
+        continuous = (can_retry and ready and not same_frame and obs.visible and obs.observed_at <= now
+                      and planar.continues(obs.planar_sample, obs.sequence, obs.observed_at))
+        if (ready and context.control.following and obs.visible and (same_frame or continuous)
+                and not context.control.quit_requested.is_set()
+                and 0 <= now - stamp <= min(MAX_GAP_S, settings.target_stale_s)):
+            if continuous:
+                planar.ramp.previous[:] = previous
+                return True
+            speed = float(np.linalg.norm(velocity))
+            if fresh_frame:
+                planar.update_gripper(context.robot, sample, speed > context.gripper_move_threshold)
+            if not planar.rings.tracking and not speed:
+                context.robot.hold()
+            else:
+                context.robot.joint_vel_cmd(velocity)
+        else:
+            if ready:
+                planar.reset()
+                ready = False
+            if following and was_anchored and planar.gripper is not None:
+                _freeze_gripper(context.robot, planar.gripper)
+            velocity = None
+            speed = 0.
+            context.robot.hold()
+        if following and context.control.following:
+            context.control_status['error'] = message
+        _check_empty_scene(context, waiting_for_feedback)
+        following = following and context.control.following
+        mode = ('planar' if ready else 'hold') if following else 'paused'
+        if following and ready and not planar.rings.tracking and not speed:
+            mode = planar.rings.mode
+            if mode == 'standby' and planar.target_limited:
+                mode = 'planar_limit'
+        context.control_status.update(motion_mode=mode, active=ready, joint_speed=speed,
+                                      guide_center=planar.guide_center if ready else None)
+        error = context.control_status['error']
+        processing = context.observation.processing_ms
+
+    live = context.live_publisher is not None and context.live_publisher.due(t0)
+    if context.diag_recorder is not None or live:
+        elapsed = time.monotonic() - cycle_start
+        row = {**frame_fields, 'host_time': t0, 'dt_s': dt, 'seq': sequence, 'new_obs': int(fresh_frame),
+               'recomputed': int(not can_retry),
+               'following': int(following), 'motion_mode': mode, 'visible': int(visible),
+               'hold_latch': int(mode != 'planar'), 'solo_follow': int(ready), 'q_cmd_valid': 1,
+               'in_deadband': int(ready and not planar.rings.tracking),
+               'joint_speed': speed, 'error': error, 'obs_time': stamp, 'processing_ms': processing,
+               'obs_age_ms': max(0., t0 - stamp) * 1000 if stamp else '',
+               'ctrl_work_ms': elapsed * 1000, 'overrun': int(elapsed > settings.ctrl_rate)}
+        _publish_row(context, row, None, velocity, live)
+    return False
+
+
+def _publish_row(context, row, q_cmd_log, qd_cmd_log, publish_live):
+    feedback = (context.feedback_sampler.snapshot()
+                if context.feedback_sampler is not None else None)
+    feedback_age = feedback_age_ms(
+        feedback, time.monotonic(),
+        feedback.get("rate_hz", context.feedback_hz) if feedback else context.feedback_hz)
+    feedback_fresh = feedback_age is not None
+    row.update({
+        **({key: feedback.get(key, '') for key in J5_FIELDS} if feedback_fresh else {}),
+        "fb_valid": int(feedback_fresh),
+        "fb_time": (f"{feedback['time']:.6f}"
+                    if feedback_fresh else ""),
+        "fb_age_ms": feedback_age if feedback_fresh else "",
+        "fb_read_ms": feedback["read_ms"] if feedback_fresh else "",
+        "fb_source": feedback.get('source', '') if feedback else '',
+        "fb_rate_hz": feedback.get("rate_hz", context.feedback_hz) if feedback_fresh else "",
+        "tracking_err_max": (float(np.max(np.abs(
+            feedback["actual"] - feedback["command"])))
+            if feedback_fresh else ""),
+    })
+    if q_cmd_log is None:
+        q_cmd_log = context.robot.get_command_pos()  # 仅读内存，待机时也记录当前指令
+    motor_velocity = feedback.get("motor_velocity") if feedback_fresh else None
+    for joint in range(6):
+        row[f"qd_cmd_rad_s_{joint + 1}"] = qd_cmd_log[joint] if qd_cmd_log is not None else ""
+        row[f"qd_motor_rad_s_{joint + 1}"] = motor_velocity[joint] if motor_velocity is not None else ""
+        row[f"q_cmd_{joint + 1}"] = q_cmd_log[joint]
+        row[f"q_act_{joint + 1}"] = (
+            feedback["actual"][joint] if feedback_fresh else "")
+        row[f"q_fb_cmd_{joint + 1}"] = (
+            feedback["command"][joint] if feedback_fresh else "")
+    row.update(gripper_command_fields(context.robot, *context.gripper_bounds))
+    if context.diag_recorder is not None:
+        context.diag_recorder.log(row)
+    if publish_live:
+        context.live_publisher.offer(row)

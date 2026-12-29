@@ -18,6 +18,7 @@ class LateralMotion:
         self.reversing = False
         self.velocity = None
         self.interval = 0.
+        self.last_sweep = None
 
     def update(self, point, palm, sequence, stamp, depth):
         if palm.visual_track is not self.track:
@@ -33,8 +34,13 @@ class LateralMotion:
         dt = stamp - self.stamp if self.stamp is not None else 0.
         if .010 <= dt <= .10:
             step = (ray - self.ray) * depth / dt
+            speed = np.linalg.norm(step)
+            if speed > 1.4 or speed * dt > .075:
+                # Don't let an implausible jump vote for the next direction.
+                self.reset()
+                return
             if self.step is not None:
-                a, b = np.linalg.norm(self.step), np.linalg.norm(step)
+                a, b = np.linalg.norm(self.step), speed
                 # Ignore a solitary spike or a zero crossing. Two consistent
                 # intervals support the new direction, never the depth axis.
                 if (min(a, b) > .06 and max(a, b) < 3. * min(a, b)
@@ -42,12 +48,45 @@ class LateralMotion:
                     self.velocity = .4 * self.step + .6 * step
                     travel = np.linalg.norm(step * dt + self.step * self.interval)
                     self.weight = min(1., (min(a, b) - .06) / .16, max(0., (travel - .010) / .012))
+                    if self.weight > 0.:
+                        self.last_sweep = stamp
                 elif b * dt > .007 and b > .15 and a > .07 and self.step @ step < -.45 * a * b:
                     self.reversing = True
             self.step, self.interval = step, dt
         else:
-            self.step = None
+            self.step = self.last_sweep = None
         self.sequence, self.stamp, self.ray, self.track = sequence, stamp, ray, palm.visual_track
+
+    def moving_along_sweep(self, compensated, threshold):
+        """Require motion along the measured sweep after wrist-motion compensation."""
+        return (self.weight > 0. and
+                compensated[:2] @ self.velocity > threshold * np.linalg.norm(self.velocity))
+
+    def correct_xy(self, command, depth, gains, feedforward, min_speed, speed_limit) -> bool:
+        """Blend current bearing into an active XY command, never into filter state."""
+        if self.last_sweep is None or self.stamp - self.last_sweep > .125:
+            return False
+        speed = np.linalg.norm(self.step)
+        if not self.weight and speed * self.interval > .035:
+            return False
+
+        # Use filtered range to scale both axes. At a turn the velocity
+        # estimate loses confidence before the position measurement does.
+        xy = self.ray * depth
+        if not self.reversing and self.step @ xy < 0. and np.linalg.norm(xy) < .035:
+            # The wrist catching up also moves the image toward centre.
+            # Keep the normal approach taper here to avoid braking twice.
+            return False
+        target = gains * xy
+        if speed >= max(.05, min_speed):
+            bounded = self.step * min(1., min(.60, speed_limit) / speed)
+            target += feedforward * (.60 + .4 * self.weight) * bounded
+        if not self.weight and target @ command < 0.:
+            # One contrary sample can brake, but cannot reverse the command.
+            target[:] = 0.
+        # Keep a small contribution from the prediction across camera frames.
+        command += .85 * (target - command)
+        return True
 
     def blend(self, position, velocity, moving, anchor, speed_limit):
         """Apply a bounded XY correction to copies, never to identity or depth."""
@@ -57,7 +96,7 @@ class LateralMotion:
         if not self.weight:
             return 0.
         xy = self.ray * position[2]
-        if not moving and (anchor is None or np.linalg.norm(xy - anchor[:2]) < .025):
+        if not moving and (anchor is None or np.linalg.norm(xy - anchor[:2]) < .018):
             return 0.
         position[:2] += self.weight * np.clip(xy - position[:2], -.06, .06)
         change = np.clip(self.velocity, -speed_limit, speed_limit) - velocity[:2]
@@ -112,8 +151,8 @@ class PalmDecelerationBrake:
         else:
             self.peak_speed = speed
         self.stamp = stamp
-        # Leave small variations and steady slow tracking alone. The existing
-        # stationary latch owns the final stop and release.
+        # Leave small variations and steady slow tracking alone. Position
+        # feedback and its deadband take over as the palm stops.
         self.scale = (max(0.35, min(1.0, speed / (0.8 * self.peak_speed)))
                       if self.peak_speed > moving_threshold else 1.0)
         return self.scale
@@ -346,10 +385,10 @@ class AdaptiveLeadGate:
 
 
 class FastStartGate:
-    """静止锁存的快速退出：连续、同向、累计位移超过噪声门槛。
+    """连续的同向位移超过噪声门槛时，提前恢复速度前馈。
 
-    只在新三维观测上调用。原速度确认通道仍独立保留；本类只是额外的
-    快速通道，不改变静止进入条件，也不放宽深度保护。
+    只在新三维观测上调用。原速度确认通道仍独立保留。
+    这里的起点仅用于判断位移，不会固定位置控制的目标。
     """
 
     def __init__(self, enable=True, frames=2, distance=0.030,
@@ -516,7 +555,7 @@ class CameraTimestampCalibrator:
 
 
 class StaticVelocityHold:
-    """静止锁存且位于位置死区内时，清除低速残余指令状态。
+    """手掌停止且位于位置死区内时，清除低速残余指令状态。
 
     高速停靠仍走原有 EMA + 加速度限制；只有线速度已经低于门槛并连续
     满足若干控制周期后才清零。运动、离开死区或禁用时会立即复位确认，

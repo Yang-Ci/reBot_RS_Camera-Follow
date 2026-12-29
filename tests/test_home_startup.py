@@ -19,7 +19,7 @@ class HomeInitializationTests(unittest.TestCase):
 
     def test_normal_home_move_and_orientation(self):
         home = np.zeros(6)
-        actual = np.deg2rad([-.02, .70, -2.85, -2.66, -13.92, .17])
+        actual = np.deg2rad([-.02, .70, -2.85, -2.66, -.10, .17])
         robot = self.make_robot(home, actual)
         options = HomeOptions(False, 0., 3.5, 8., True)
         with mock.patch('robot_follow.runtime.home.time.sleep'):
@@ -29,7 +29,27 @@ class HomeInitializationTests(unittest.TestCase):
         kwargs = robot.move_to_joints.call_args.kwargs
         self.assertEqual(kwargs['speed_deg_s'], 8.)
         self.assertFalse(kwargs['allow_limit_recovery'])
+        self.assertTrue(kwargs['require_exact_target'])
         self.assertIsNone(kwargs['actual_tolerance_deg'])
+
+    def test_normal_home_rejects_measured_j5_divergence_before_ready(self):
+        home = np.deg2rad([47.35, 18.04, 34.27, -15.53, -8.80, -.82])
+        for offset in (-13.92, 13.81, 2.01):
+            robot = self.make_robot(np.zeros(6), home + np.deg2rad([0., 0., 0., 0., offset, 0.]))
+            with self.subTest(offset=offset), mock.patch('robot_follow.runtime.home.time.sleep'), \
+                    self.assertRaisesRegex(RuntimeError, 'J5 未到达 HOME'):
+                initialize_home(robot, home, HomeOptions(False, 0., 3.5, 8., True),
+                                lambda *a, **k: False, mock.Mock())
+            robot.forward_kinematics.assert_not_called()
+
+    def test_j5_fault_before_home_refuses_motion(self):
+        home = np.zeros(6)
+        robot = self.make_robot(home, home)
+        robot.get_j5_diagnostics.return_value = {'j5_fault_code': 8}
+        with self.assertRaisesRegex(RuntimeError, 'J5 故障码 8'):
+            initialize_home(robot, home, HomeOptions(False, 0., 3.5, 8., True),
+                            lambda *a, **k: False, mock.Mock())
+        robot.move_to_joints.assert_not_called()
 
     def test_near_limit_compensation_keeps_actual_target_and_speed_caps(self):
         home = np.zeros(6)

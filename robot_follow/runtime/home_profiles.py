@@ -5,11 +5,14 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+
+from robot_follow.configuration.joint_coordinates import home_reference
 
 
 def validate_home_samples(samples, stamps, now, lower, upper, forward_kinematics, workspace):
@@ -45,6 +48,9 @@ def validate_home_pose(pose, lower, upper, forward_kinematics, workspace):
     if pose.shape != (6,) or not np.isfinite(pose).all():
         raise ValueError('HOME 关节角无效')
     pose = pose.copy()
+    if not lower[5] <= pose[5] <= upper[5]:
+        raise ValueError(f'HOME 的 J6 超出当前零点的软限位 '
+                         f'{math.degrees(lower[5]):.1f}° 至 {math.degrees(upper[5]):.1f}°')
     if np.any(pose < lower) or np.any(pose > upper):
         raise ValueError('HOME 关节角超出软限位')
     position = np.asarray(forward_kinematics(pose), dtype=float)
@@ -72,16 +78,36 @@ def profile_path(directory, name):
     return Path(directory) / (hashlib.sha256(name.encode('utf-8')).hexdigest() + '.json')
 
 
-def save_profile(directory, name, pose, position):
-    """Atomically save a validated candidate; keep the active HOME unchanged."""
+def save_profile(directory, name, pose, position, calibration):
+    """Save a named candidate without modifying the default HOME."""
     target = profile_path(directory, name)
+    _write_home(target, pose, position, calibration, name=name.strip())
+    return target
+
+
+def save_default(path, pose, position, calibration):
+    """Preserve the previous default HOME before atomically replacing it."""
+    return _write_home(Path(path), pose, position, calibration)
+
+
+def _write_home(target, pose, position, calibration, name=None):
     pose, position = np.asarray(pose, dtype=float), np.asarray(position, dtype=float)
     if (pose.shape != (6,) or position.shape != (3,) or not np.isfinite(pose).all()
             or not np.isfinite(position).all()):
         raise ValueError('HOME 数据无效')
     target.parent.mkdir(parents=True, exist_ok=True)
-    data = {'name': name.strip(), 'home_joint_pos': pose.tolist(),
+    data = {**home_reference(calibration), 'home_joint_pos': pose.tolist(),
             'tcp_position': position.tolist(), 'timestamp': datetime.now(timezone.utc).isoformat()}
+    backup = None
+    if name is not None:
+        data['name'] = name
+    elif target.exists():
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        backup = target.with_name(f'{target.stem}.backup_{stamp}{target.suffix}')
+        with target.open('rb') as source, backup.open('xb') as dest:
+            shutil.copyfileobj(source, dest)
+            dest.flush()
+            os.fsync(dest.fileno())
     fd, temp_name = tempfile.mkstemp(prefix='.home-', suffix='.tmp', dir=target.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -93,4 +119,4 @@ def save_profile(directory, name, pose, position):
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
-    return target
+    return backup

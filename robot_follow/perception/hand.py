@@ -24,6 +24,7 @@ import cv2
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
+from robot_follow.perception.scheduling import vision_cores
 from robot_follow.perception.palm_identity import PalmIdentity, candidates
 from robot_follow.perception.depth_sampling import (DEPTH_PATCH, MAX_DEPTH_M,
                                                     MIN_DEPTH_M, get_median_depth)
@@ -47,8 +48,7 @@ class PalmDetector:
     """MediaPipe 手掌检测器（VIDEO 模式，利用跨帧跟踪更稳）
 
     backend: "auto"（优先 GPU，失败回退 CPU）/ "gpu" / "cpu"
-    GPU delegate 依赖 OpenGL ES/EGL，桌面独显 Linux 一般可用；
-    推理从 CPU XNNPACK ~10ms 降到 GPU ~3-5ms。
+    GPU delegate 依赖 OpenGL ES/EGL，实际速度取决于设备和负载。
     """
 
     def __init__(self, backend="auto", min_detection_confidence=MIN_DETECTION_CONFIDENCE,
@@ -68,8 +68,18 @@ class PalmDetector:
         self.backend = "cpu"
         if try_gpu:
             try:
-                self.detector = self._create(
-                    mp_python.BaseOptions.Delegate.GPU)
+                with vision_cores(lock_target):
+                    self.detector = self._create(mp_python.BaseOptions.Delegate.GPU)
+                    if lock_target:
+                        # Exercise lazy GPU initialization before HOME. Never feed
+                        # this frame to identity, the tracker or the servo.
+                        try:
+                            blank = np.zeros((480, 848, 3), dtype=np.uint8)
+                            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=blank)
+                            self.detector.detect_for_video(image, 0)
+                        except Exception:
+                            self.detector.close()
+                            raise
                 self.backend = "gpu"
             except Exception as exc:
                 if backend == "gpu":

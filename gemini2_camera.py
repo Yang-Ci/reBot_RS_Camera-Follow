@@ -83,36 +83,45 @@ class Gemini2Camera:
                 print(f"[{self.device_name}] 切换深度工作模式失败({e})，将回退到 30fps")
 
         # ---- 彩色流（请求 MJPG，取流后用 OpenCV 解码，省 USB 带宽）----
+        wide_305 = 'gemini 305' in self.device_name.lower() and (width, height, fps) == (848, 480, 60)
         color_profiles = self.pipeline.get_stream_profile_list(OBSensorType.COLOR_SENSOR)
         try:
             color_profile = color_profiles.get_video_stream_profile(
                 width, height, OBFormat.MJPG, fps)
         except OBError:
-            # 诊断：打印相机当前实际枚举到的全部彩色 profile
-            # （60fps MJPG 只在 USB 3.x 下出现；看不到就说明链路掉到 USB 2.0）
-            print(f"[{self.device_name}] 未找到 {width}x{height}@{fps} MJPG，"
-                  f"相机实际支持的彩色流:")
-            for i in range(color_profiles.get_count()):
-                p = color_profiles.get_stream_profile_by_index(i)
-                print(f"    {p.get_width()}x{p.get_height()}@"
-                      f"{p.get_fps()} {p.get_format()}")
-            # 退而求其次：任意分辨率但帧率达标的 MJPG（保帧率优先于保分辨率）
-            color_profile = None
-            best_area = None
-            for i in range(color_profiles.get_count()):
-                p = color_profiles.get_stream_profile_by_index(i)
-                if p.get_format() == OBFormat.MJPG and p.get_fps() == fps:
-                    area = p.get_width() * p.get_height()
-                    if best_area is None or area < best_area:
-                        color_profile, best_area = p, area
-            if color_profile is None:
-                color_profile = color_profiles.get_default_video_stream_profile()
-            print(f"[{self.device_name}] 回退使用: {color_profile.get_width()}x"
-                  f"{color_profile.get_height()}@{color_profile.get_fps()}")
+            if wide_305:
+                # The 305 may expose uncompressed RGB instead of MJPG.
+                color_profile = color_profiles.get_video_stream_profile(
+                    width, height, OBFormat.RGB, fps)
+            else:
+                # 诊断：打印相机当前实际枚举到的全部彩色 profile
+                # （60fps MJPG 只在 USB 3.x 下出现；看不到就说明链路掉到 USB 2.0）
+                print(f"[{self.device_name}] 未找到 {width}x{height}@{fps} MJPG，"
+                      f"相机实际支持的彩色流:")
+                for i in range(color_profiles.get_count()):
+                    p = color_profiles.get_stream_profile_by_index(i)
+                    print(f"    {p.get_width()}x{p.get_height()}@"
+                          f"{p.get_fps()} {p.get_format()}")
+                # 退而求其次：任意分辨率但帧率达标的 MJPG（保帧率优先于保分辨率）
+                color_profile = None
+                best_area = None
+                for i in range(color_profiles.get_count()):
+                    p = color_profiles.get_stream_profile_by_index(i)
+                    if p.get_format() == OBFormat.MJPG and p.get_fps() == fps:
+                        area = p.get_width() * p.get_height()
+                        if best_area is None or area < best_area:
+                            color_profile, best_area = p, area
+                if color_profile is None:
+                    color_profile = color_profiles.get_default_video_stream_profile()
+                print(f"[{self.device_name}] 回退使用: {color_profile.get_width()}x"
+                      f"{color_profile.get_height()}@{color_profile.get_fps()}")
         config.enable_stream(color_profile)
         # 记录实际生效的彩色分辨率（可能与请求的 640x480 不同，如 60fps 模式下 1280x720）
         self.width = color_profile.get_width()
         self.height = color_profile.get_height()
+
+        print(f"[{self.device_name}] 彩色流: {self.width}x{self.height}@{color_profile.get_fps()} "
+              f"{color_profile.get_format()}")
 
         # ---- 深度流（HW D2C 时优先用官方推荐的 D2C profile 列表选择）----
         depth_profile = None
@@ -126,7 +135,7 @@ class Gemini2Camera:
                             and p.get_fps() == fps):
                         depth_profile = p
                         break
-                if depth_profile is None and d2c_profiles.get_count() > 0:
+                if depth_profile is None and not wide_305 and d2c_profiles.get_count() > 0:
                     # 兜底取 D2C 列表里帧率最高的（取第一个帧率随缘：实测出现过 10/30fps）
                     depth_profile = max(
                         (d2c_profiles.get_stream_profile_by_index(i)
@@ -141,7 +150,13 @@ class Gemini2Camera:
                 depth_profile = depth_profiles.get_video_stream_profile(
                     width, height, OBFormat.Y16, fps)
             except OBError:
+                if wide_305:
+                    raise
                 depth_profile = depth_profiles.get_default_video_stream_profile()
+        if wide_305:
+            for profile in (color_profile, depth_profile):
+                if (profile.get_width(), profile.get_height(), profile.get_fps()) != (width, height, fps):
+                    raise RuntimeError('Gemini 305 未提供匹配的 848x480@60 彩色和深度流')
         config.enable_stream(depth_profile)
         print(f"[{self.device_name}] 深度流: {depth_profile.get_width()}x"
               f"{depth_profile.get_height()}@{depth_profile.get_fps()}")
@@ -154,6 +169,15 @@ class Gemini2Camera:
         try:
             self.pipeline.start(config)
             self._finish_initialization(color_exposure_ms)
+            if wide_305:
+                for _ in range(5):
+                    color, depth, _ = self.get_frames(latest_only=False)
+                    if color is not None and depth is not None:
+                        if color.shape[:2] != (height, width) or depth.shape != (height, width):
+                            raise RuntimeError('Gemini 305 的彩色帧与对齐深度帧尺寸不匹配')
+                        break
+                else:
+                    raise RuntimeError('Gemini 305 的 848x480 彩色帧与对齐深度帧未就绪')
         except BaseException:
             # Construction failed after streaming began; do not leave the device occupied.
             try:

@@ -17,11 +17,22 @@ def args(**overrides):
 
 class MotionOptionsTests(unittest.TestCase):
     @mock.patch.dict(os.environ, {}, clear=True)
-    def test_detector_defaults_to_cpu_and_allows_explicit_override(self):
+    def test_detector_default_and_explicit_override(self):
         self.assertEqual(parse_args([]).detector_backend, 'cpu')
         # The web launcher uses this entry point without a backend override.
-        self.assertEqual(parse_args(['--camera', 'gemini305', '--headless',
-                                     '--web-control']).detector_backend, 'cpu')
+        web = ['--camera', 'gemini305', '--headless', '--web-control']
+        with mock.patch('platform.system', return_value='Linux'), \
+                mock.patch('platform.machine', return_value='x86_64') as machine, \
+                mock.patch('pathlib.Path.glob', return_value=['renderD128']), \
+                mock.patch('os.access', return_value=True) as access:
+            self.assertEqual(parse_args(web).detector_backend, 'auto')
+            self.assertEqual(parse_args(web + ['--detector-backend', 'cpu']).detector_backend, 'cpu')
+            self.assertEqual(parse_args(['--camera', 'gemini336']).detector_backend, 'cpu')
+            access.return_value = False
+            self.assertEqual(parse_args(web).detector_backend, 'cpu')
+            access.return_value = True
+            machine.return_value = 'aarch64'
+            self.assertEqual(parse_args(web).detector_backend, 'cpu')
         for backend in ('cpu', 'gpu', 'auto'):
             with self.subTest(backend=backend):
                 self.assertEqual(parse_args(['--detector-backend', backend]).detector_backend,

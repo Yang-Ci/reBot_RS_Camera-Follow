@@ -14,13 +14,67 @@ from robot_follow.configuration.follow import FollowConfiguration
 from robot_follow.control.components import ServoComponents
 from robot_follow.control.depth_recovery import DepthTargetRecovery
 from robot_follow.control.guards import apply_stationary_joint_hold, pause_runtime_workspace
-from robot_follow.control.servo import ServoContext, ServoSettings, run_servo_loop
-from robot_follow.control.table_safety import feedback_error, limit_downward_velocity
+from robot_follow.control.servo import ServoContext, ServoSettings, _check_empty_scene, run_servo_loop
+from robot_follow.control.table_safety import feedback_error, limit_downward_velocity, trajectory_downward_cap
 from robot_follow.perception.start_gesture import OpenPalmStartGate, is_open_palm
 from robot_follow.runtime.control import RunControl
 from robot_follow.perception.palm_identity import Palm, PalmIdentity
 from robot_follow.runtime.observation import TargetObservation
 from robot_follow.runtime.telemetry import PhaseTelemetry
+
+
+class EmptySceneTests(unittest.TestCase):
+    def setUp(self):
+        self.control = RunControl(following=True)
+        self.context = types.SimpleNamespace(control=self.control, observation=TargetObservation(),
+                                             web_commands=queue.SimpleQueue(), follow_enabled=True,
+                                             control_status={})
+
+    def empty_frames(self, count):
+        for frame in range(count):
+            stamp = 10. + frame / 20.
+            self.control.observe_hands(0, stamp, stamp + .03)
+
+    def check(self, now, waiting=False):
+        with mock.patch('robot_follow.control.servo.time.monotonic', return_value=now):
+            _check_empty_scene(self.context, waiting)
+
+    def test_only_a_fresh_empty_capture_at_five_seconds_requests_shutdown(self):
+        self.empty_frames(100)
+        self.check(15.03)
+        self.assertFalse(self.control.quit_requested.is_set())
+        self.assertIn('秒后自动回零', self.context.control_status['error'])
+        self.control.observe_hands(0, 15., 15.03)
+        self.check(15.04)
+        self.assertTrue(self.control.quit_requested.is_set())
+        self.assertFalse(self.control.following or self.control.gesture_start_allowed)
+
+    def test_any_hand_invalid_capture_or_stalled_vision_cancels_countdown(self):
+        for count, stamp, now in [(1, 15., 15.03), (2, 15., 15.03), (None, 15., 15.03),
+                                  (0, 15., 15.20), (0, 15.4, 15.43)]:
+            self.empty_frames(100)
+            self.control.observe_hands(count, stamp, now)
+            self.check(now)
+            self.assertFalse(self.control.quit_requested.is_set())
+        self.empty_frames(101)
+        self.check(16.)
+        self.assertIsNone(self.control.last_empty_frame)
+        self.assertFalse(self.control.quit_requested.is_set())
+
+    def test_pause_and_feedback_protection_preempt_return(self):
+        self.empty_frames(101)
+        self.context.web_commands.put(False)
+        self.check(15.03)
+        self.assertFalse(self.control.quit_requested.is_set())
+        self.context.web_commands.get_nowait()
+        self.control.following = False
+        self.check(15.04)
+        self.assertIsNone(self.control.last_empty_frame)
+        self.control.following = True
+        self.empty_frames(101)
+        self.check(15.04, waiting=True)
+        self.assertIsNone(self.control.last_empty_frame)
+        self.assertFalse(self.control.quit_requested.is_set())
 
 
 class GestureTests(unittest.TestCase):
@@ -83,6 +137,12 @@ class TableGuardTests(unittest.TestCase):
         self.assertIn('无效', feedback_error({**sample, 'actual': [float('nan')]*6}, 10.2))
         self.assertIn('过期', feedback_error({**sample, 'time': 11.}, 10.2))
 
+    def test_joint_ramp_converges_to_table_limit_from_either_height(self):
+        self.assertAlmostEqual(trajectory_downward_cap(-.05, .312, .4), .15)
+        self.assertAlmostEqual(trajectory_downward_cap(-.05, .4, .306), .10)
+        self.assertAlmostEqual(trajectory_downward_cap(-.05, .3, .4), .05)
+        self.assertEqual(trajectory_downward_cap(.1, .4, .29), 0.)
+
     def test_guard_slows_downward_and_stops_below_limit(self):
         speed, stop = limit_downward_velocity(-.1, .265, .265)
         self.assertFalse(stop)
@@ -115,6 +175,21 @@ class DepthRecoveryTests(unittest.TestCase):
         np.testing.assert_allclose(gate.apply(palm, weight, True), (start + palm) / 2)
         weight = gate.update(palm, True, False, 6, .33)
         np.testing.assert_allclose(gate.apply(palm, weight, True), palm)
+
+    def test_measured_single_palm_restarts_on_correct_side_after_frozen_depth(self):
+        neutral = np.array([0., 0., .40])
+        gate = DepthTargetRecovery(neutral, allow_new_position=True)
+        gate.apply(neutral + [.09, 0., 0.], 1., trusted=True)
+        palm = neutral - [.08, 0., 0.]
+        self.assertEqual(gate.update(palm, True, True, 1, .03), 0.)
+        self.assertEqual(gate.update(palm, True, False, 2, .06, bridged=True), 0.)
+        self.assertTrue(gate.holding)
+        weight = gate.update(palm, True, False, 3, .09, first_step_s=.01)
+        self.assertFalse(gate.holding)
+        self.assertGreater(weight, 0.)
+        self.assertLess(weight, 1.)
+        np.testing.assert_allclose(gate.apply(palm, weight, trusted=True), palm)
+        self.assertEqual(gate.update(palm, True, False, 4, .30, first_step_s=.01), 1.)
 
     def test_frozen_jump_followed_by_consistent_fresh_frames_and_blend(self):
         neutral = np.array([0., 0., .35])
@@ -257,6 +332,35 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
             self.observation.frozen = frozen
             self.observation.observed_at = time.monotonic()
             self.observation.sequence += 1
+
+    def test_j5_fault_latches_against_gesture_and_explicit_restart(self):
+        snapshot = self.feedback.snapshot
+        self.feedback.snapshot = lambda: dict(snapshot(), j5_fault_code=4)
+        self.commands.put(True)
+        self.wait_for(lambda: self.control.servo_failed)
+        self.assertIn('J5', self.status['error'])
+        self.assertIn('故障码 4', self.status['error'])
+        self.feedback.snapshot = snapshot
+        self.commands.put('gesture')
+        self.commands.put(True)
+        time.sleep(.04)
+        self.assertFalse(self.control.following)
+        self.assertFalse(self.control.gesture_start_allowed)
+        self.assertEqual(self.robot.commands, [])
+
+    def test_boundary_cannot_rearm_if_j5_does_not_reach_goal(self):
+        snapshot = self.feedback.snapshot
+        def move(goal, **opts):
+            self.robot.q = goal.copy()
+            def misaligned():
+                sample = snapshot()
+                sample['actual'][4] += math.radians(4.)
+                return sample
+            self.feedback.snapshot = misaligned
+        self.exercise_boundary(move)
+        self.assertTrue(self.control.servo_failed)
+        self.assertIn('J5 未到达 HOME', self.status['error'])
+        self.assertIsNone(self.control.boundary_arrived_at)
 
     def test_hand_loss_keeps_follow_enabled_and_accepts_new_position(self):
         self.refresh(); self.commands.put(True)
@@ -451,68 +555,166 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         self.assertLessEqual(np.count_nonzero(speed[65:200] == 0.), 5)
         self.assertLessEqual(np.max(abs(speed)), ctx.max_vel_cart)
         self.assertGreater(abs(speed[203]), .01)
+        self.assertTrue(any(row['image_xy_active'] for row in rows[40:204]))
+        self.assertFalse(any(row['image_xy_active'] for row in rows[112:116]))
         for row in rows[204:]:
+            self.assertEqual(row['image_xy_active'], 0)
             self.assertEqual(row['identity_decision'], 'ambiguous_owner')
             self.assertEqual(row['joint_speed'], 0.)
             self.assertEqual(row['lateral_weight'], 0.)
 
-    def test_solo_recovery_inside_servo_then_overlap_and_intermittent_depth(self):
+    def test_slow_single_palm_keeps_xyz_position_control_and_deadband_hysteresis(self):
+        from robot_follow.control.servo import _run_servo_loop
+
         self.stop.set()
         self.thread.join(2)
-        self.stop.clear()
+        cfg = FollowConfiguration()
+        profile = cfg.load_follow_cfg(Path(__file__).resolve().parents[1] / 'config/follow.yaml')
+        profile['follow'].update(position_deadband=.03, deadband_hysteresis=5/3)
+        cfg.apply_follow_cfg(profile)
+        parts = ServoComponents.from_configuration(cfg, bearing_depth=True)
+        ctx = self.context
+        ctx.kf, ctx.fast_start = parts.target_filter, parts.fast_start
+        ctx.stabilize_palm = ctx.allow_new_palm_position = ctx.control.following = True
+        # Simulate a slow hand with a fixed camera. A stale client requesting
+        # joint hold must not suppress single-palm position feedback either.
+        ctx.stationary_joint_hold = True
+        rows, identity = [], PalmIdentity()
+        ctx.diag_recorder = types.SimpleNamespace(log=rows.append)
+        direction = np.array([2., -2., 1.]) / 3.
+        # At 25 Hz every step is 1 mm or less. The same 40 mm error is
+        # inside the band on departure and outside it on the way back.
+        distances = np.interp(np.arange(200), [0, 10, 50, 62, 87, 104, 129, 142, 167, 199],
+                              [0., 0., .04, .04, .065, .065, .04, .04, .015, .015])
+
+        def clock():
+            return 10. + len(rows) * .01
+
+        def tick():
+            frame, repeat = divmod(len(rows), 4)
+            if frame == len(distances):
+                return True
+            if not repeat:
+                stamp = clock() - .02
+                xyz = direction * distances[frame] + [0., 0., ctx.desired_depth]
+                x, y, z = xyz
+                palm = Palm(0, [.5, .35] + xyz[:2], .06/z, 'Left', z)
+                identity.select([palm], 1, stamp)
+                track = dict(lost=0, x3d=x, y3d=y, z3d=z, measured_point=xyz, measured_palm=palm)
+                self.observation.publish(track, observed_at=stamp, arrived_at=stamp,
+                                         published_at=clock(), hardware_time=False)
+            return False
+
+        ctx.stop_ctrl = types.SimpleNamespace(is_set=tick, wait=lambda delay: None)
+        ctx.feedback_sampler = types.SimpleNamespace(snapshot=lambda: dict(
+            time=clock(), read_ms=.5, actual=self.robot.q.copy(), command=self.robot.q.copy()))
+        with mock.patch('robot_follow.control.servo.time', types.SimpleNamespace(monotonic=clock)):
+            _run_servo_loop(ctx, ServoSettings.from_configuration(cfg))
+        self.assertTrue(all(r['solo_follow'] and not r['hold_latch']
+                            and not r['stationary_joint_hold'] for r in rows))
+        self.assertTrue(all(r['joint_speed'] > 0. for r in rows if not r['in_deadband']))
+        for row in rows[56*4:62*4] + rows[181*4:]:
+            self.assertEqual(row['in_deadband'], 1)
+            self.assertEqual(row['joint_speed'], 0.)
+        for row in rows[96*4:104*4] + rows[135*4:142*4]:
+            self.assertEqual(row['in_deadband'], 0)
+            self.assertEqual(row['ff_moving'], 0)
+            self.assertEqual(row['motion_mode'], 'following')
+            for joint, sign in enumerate(direction, 1):
+                self.assertGreater(sign * row[f'qd_cmd_rad_s_{joint}'], 0.)
+
+    def test_first_solo_frame_steers_to_new_palm_and_restarts_pinch_history(self):
+        from robot_follow.control.gripper import GripperMapper
+        from robot_follow.control.servo import _run_servo_loop
+
+        self.stop.set()
+        self.thread.join(2)
         cfg = FollowConfiguration()
         cfg.apply_follow_cfg(cfg.load_follow_cfg(Path(__file__).resolve().parents[1] / 'config/follow.yaml'))
         parts = ServoComponents.from_configuration(cfg, bearing_depth=True)
-        self.context.kf, self.context.fast_start = parts.target_filter, parts.fast_start
-        self.context.stabilize_palm = self.context.allow_new_palm_position = True
-        rows = []
+        ctx = self.context
+        ctx.kf, ctx.fast_start = parts.target_filter, parts.fast_start
+        ctx.stabilize_palm = ctx.allow_new_palm_position = ctx.control.following = True
+        ctx.stationary_joint_hold = False  # Depth and identity holds must still work.
+        ctx.owner_gripper = GripperMapper(
+            closed_px=20., open_px=200., closed_deg=0., open_deg=100., initial_deg=0.,
+            filter_mode='ema', smoothing=1., deadband=2., hold_while_moving=False,
+            euro_filter=lambda x: x, palm_ratio_range=(.18, .9))
+        rows, grip = [], []
+        self.robot.set_gripper_deg = lambda deg: grip.append((len(rows) // 4, deg))
+        ctx.diag_recorder = types.SimpleNamespace(log=rows.append)
         identity = PalmIdentity()
-        self.context.diag_recorder = types.SimpleNamespace(log=rows.append)
-        self.thread = threading.Thread(target=run_servo_loop,
-                                       args=(self.context, ServoSettings.from_configuration(cfg)))
-        self.thread.start()
+        # Four servo ticks per camera frame. Both hands are present on frame
+        # 3, then the second becomes the only hand. Frame 10 is an overlap.
+        def clock():
+            return 10. + len(rows) * .01
 
-        def frame(x, z, *, frozen=False, pair=False):
-            now = time.monotonic()
-            palm = Palm(0, np.array([.5 + x, .4]), .06 / z, 'Right', z)
-            identity.select([palm], 1, now)
-            with self.lock:
-                self.observation.position_cam = [x, 0., z]
-                self.observation.measured_palm = palm
-                self.observation.observed_at = now
-                self.observation.frozen = frozen
-                self.observation.ambiguous_palms = (palm, Palm(1, palm.xy, .13, 'Right', z)) if pair else ()
-                self.observation.sequence += 1
-                seq = self.observation.sequence
-                if not self.control.following:
-                    self.commands.put(True)
-            self.wait_for(lambda: sum(r['seq'] == seq and r['following'] for r in rows) >= 2)
-            return next(r for r in rows if r['seq'] == seq and r['following'])
+        def tick():
+            frame, repeat = divmod(len(rows), 4)
+            if frame == 20:
+                return True
+            if repeat:
+                return False
+            left = 4 <= frame <= 6 or 11 <= frame <= 16
+            x = .13 if left else -.12 if 7 <= frame <= 10 else 0.
+            z = .47 if left else .35
+            p = Palm(0, np.array([.5 + 1.5*x, .36]), .06/z, 'Left' if left else 'Right', z)
+            palms = [p]
+            if frame in (3, 10):
+                xy = np.array([.695, .36]) if frame == 3 else p.xy.copy()
+                palms.append(Palm(1, xy, .13, 'Left', .47 if frame == 3 else z))
+            stamp = clock() - .02
+            identity.recovery_palm = self.observation.recovery_palm
+            identity.recovery_rival = self.observation.recovery_rival
+            self.assertEqual(identity.select(palms, len(palms), stamp), 0)
+            if frame == 11:
+                track = dict(lost=0, x3d=x, y3d=0., z3d=.35, z3d_frozen=True)
+            else:
+                track = dict(lost=0, x3d=x, y3d=0., z3d=z, measured_palm=p, other_palm=identity.other,
+                             measured_point=(x, 0., z))
+            self.observation.publish(track, observed_at=stamp, arrived_at=stamp, published_at=clock(),
+                                     hardware_time=False, ambiguous_palms=identity.ambiguous_palms)
+            world = [types.SimpleNamespace(x=.5, y=.5, z=0.) for _ in range(21)]
+            world[9].y += .08
+            world[8].x += .008 if left else .08
+            self.observation.publish_pinch((stamp, p, 30., world, world))
+            return False
 
-        for _ in range(6):
-            self.assertEqual(frame(0., .35)['identity_decision'], 'accepted')
-        for _ in range(2):
-            self.assertEqual(frame(0., .42)['new_obs'], 0)
-        restored = frame(0., .42)
-        self.assertEqual(restored['identity_decision'], 'confirmed_return')
-        self.assertEqual(restored['joint_speed'], 0.)
-        self.assertAlmostEqual(restored['target_z'], .35)
-        self.assertGreater(max(frame(.01*i, .42)['joint_speed'] for i in range(1, 16)), 0.)
-        for i in range(30):
-            rejected = frame(-.2, .42, frozen=bool(i % 2))
-            if rejected['identity_age_ms'] >= 300:
-                break
-        self.assertGreaterEqual(rejected['identity_age_ms'], 300)
-        self.assertEqual(rejected['joint_speed'], 0.)
-        self.assertIn('等待原手', rejected['error'])
-        for _ in range(4):
-            row = frame(.15, .42, pair=True)
-            self.assertEqual(row['identity_decision'], 'ambiguous_owner')
+        ctx.stop_ctrl = types.SimpleNamespace(is_set=tick, wait=lambda delay: None)
+        ctx.feedback_sampler = types.SimpleNamespace(snapshot=lambda: dict(
+            time=clock(), read_ms=.5, actual=self.robot.q.copy(), command=self.robot.q.copy()))
+        with mock.patch('robot_follow.control.servo.time', types.SimpleNamespace(monotonic=clock)):
+            _run_servo_loop(ctx, ServoSettings.from_configuration(cfg))
+
+        # Two detected palms must not inherit single-palm positioning even
+        # when the current hand can be distinguished from the second one.
+        for row in rows[12:16]:
+            self.assertFalse(row['solo_follow'])
+            self.assertTrue(row['stationary_joint_hold'])
+        for frame, x, z in ((4, .13, .47), (7, -.12, .35), (12, .13, .47)):
+            row = rows[4*frame]
+            self.assertEqual(row['identity_decision'], 'solo_acquired')
+            self.assertEqual(row['motion_mode'], 'following')
+            self.assertEqual(row['stationary_joint_hold'], 0)
+            self.assertEqual(row['hold_latch'], 0)
+            self.assertAlmostEqual(row['target_x'], x)
+            self.assertAlmostEqual(row['target_z'], z)
+            self.assertAlmostEqual(row['kv_x'], 0.)
+            self.assertGreater(row['qd_cmd_rad_s_1'] * x, 0.)
+            self.assertTrue(all(r['new_obs'] == 0 for r in rows[4*frame+1:4*frame+4]))
+            self.assertTrue(all(r['qd_cmd_rad_s_1'] * x > 0 for r in rows[4*frame:4*frame+12]))
+        for row in rows[40:48]:
             self.assertEqual(row['joint_speed'], 0.)
-        self.assertTrue(self.control.following)
+            self.assertEqual(row['stationary_joint_hold'], 1)
+            self.assertIn('深度' if row['frozen'] else '请只显示一只手', row['error'])
+        self.assertTrue(all(r['joint_speed'] == 0. for r in rows[68:]))
+        self.assertTrue(all(r['following'] for r in rows))
+        # No pinch from the previous hand may count toward the new median.
+        self.assertEqual(grip, [(2, 100.), (6, 0.), (9, 100.), (14, 0.), (19, 100.)])
 
-    def test_ekf_holds_on_sixth_distractor_and_waits_for_three_owner_frames(self):
-        # Use the production EKF worker with a same-side distractor at a different depth.
+    def test_ekf_keeps_confirmation_when_detection_count_is_unknown(self):
+        # Palm.solo stays false. A missing second descriptor alone must
+        # never activate immediate handover or release an ambiguous pair.
         self.stop.set()
         self.thread.join(2)
         self.stop.clear()
@@ -560,13 +762,13 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         self.assertEqual(self.robot.set_gripper_deg.call_count, 2)
         # A short burst must recover immediately on the next good measurement.
         for _ in range(5):
-            self.assertNotIn('等待原手', publish(-.17, .42)['error'])
+            self.assertNotIn('请只显示一只手', publish(-.17, .42)['error'])
         self.assertEqual(self.robot.set_gripper_deg.call_count, 2)
-        self.assertNotIn('等待原手', publish(.03)['error'])
+        self.assertNotIn('请只显示一只手', publish(.03)['error'])
         for count in range(1, 10):
             row = publish(-.17, .42)
             self.assertAlmostEqual(row['target_x'], .03)
-            self.assertEqual('等待原手' in row['error'], count >= 6)
+            self.assertEqual('请只显示一只手' in row['error'], count >= 6)
             if count >= 6:
                 self.assertEqual(row['joint_speed'], 0.)
                 self.assertEqual(row['stationary_joint_hold'], 1)
@@ -576,10 +778,10 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
             (.03, .35, False, False), (.031, .35, False, False),
         ]:
             row = publish(x, depth, bridged=bridged, frozen=frozen)
-            self.assertIn('等待原手', row['error'])
+            self.assertIn('深度' if bridged or frozen else '请只显示一只手', row['error'])
             self.assertEqual(row['joint_speed'], 0.)
         self.assertEqual(self.robot.set_gripper_deg.call_count, 3)
-        self.assertNotIn('等待原手', publish(.032)['error'])
+        self.assertNotIn('请只显示一只手', publish(.032)['error'])
         self.assertEqual(self.robot.set_gripper_deg.call_count, 4)
         restored = next(i for i, row in enumerate(rows) if row['seq'] == self.observation.sequence)
         self.assertEqual(rows[restored]['identity_decision'], 'confirmed_return')
@@ -624,8 +826,9 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         self.robot.move_to_joints = mock.Mock(side_effect=move)
         if kinematics is not None:
             self.context.compute_tcp_fk_and_jacobian = kinematics
-        with mock.patch('robot_follow.control.servo.horizontal_radial_soft_wall',
-                        side_effect=lambda p, v, r: (v, True)):
+        self.height = .234
+        with mock.patch('robot_follow.control.servo.camera_velocity_to_tcp',
+                        return_value=np.array([0., 0., -.04, 0., 0., 0.])):
             self.refresh()
             self.commands.put(True)
             self.wait_for(lambda: 'HOME' in self.status['error']
@@ -633,18 +836,46 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
         self.assertFalse(self.control.following)
         self.assertEqual(self.control.gesture_start_allowed, '已返回 HOME' in self.status['error'])
 
-    def test_outward_braking_uses_feedback_and_leaves_inward_motion_available(self):
-        from robot_follow.control.boundary_home import workspace_braking
-        settings = ServoSettings.from_configuration(FollowConfiguration())
-        cmd, actual = np.array([.20, -.05, .4]), np.array([.20, -.085, .4])
-        scale, reason = workspace_braking(cmd, actual, [0., -.2, 0.], settings)
-        self.assertLess(scale, .5)
-        self.assertEqual(reason, 'Y下限')
-        self.assertEqual(workspace_braking(cmd, actual, [0., .2, 0.], settings), (1., ''))
-        p = np.array([.29, .29, .4])
-        self.assertEqual(workspace_braking(p, p, [.15, .15, 0.], settings)[1], '水平半径')
+    def test_side_wall_slides_then_reverses_without_home_or_gesture(self):
+        self.context.boundary_home_speed = 12.
+        self.context.compute_tcp_fk_and_jacobian = lambda robot, q: (
+            np.array([.2, -.1, .34]), np.eye(3), np.eye(6))
+        self.robot.move_to_joints = mock.Mock()
+        self.observation.position_cam = [.14, -.11, .35]
+        velocity = np.array([.04, -.08, .03, 0., 0., 0.])
+        with mock.patch('robot_follow.control.servo.camera_velocity_to_tcp',
+                        side_effect=lambda *args: velocity.copy()):
+            self.refresh()
+            self.commands.put(True)
+            # Repeated motion releases the normal stationary-hand hold.
+            for x in np.linspace(.14, .24, 9):
+                self.observation.position_cam = [x, -.11, .35]
+                self.refresh()
+                time.sleep(.02)
+            self.wait_for(lambda: self.robot.commands and self.robot.commands[-1][0] > .01)
+            self.assertAlmostEqual(self.robot.commands[-1][1], 0.)
+            self.assertGreater(self.robot.commands[-1][2], .01)
+            self.assertTrue(self.control.following)
+            velocity[1] = .08
+            self.refresh()
+            self.wait_for(lambda: self.robot.commands[-1][1] > .01)
+        self.robot.move_to_joints.assert_not_called()
+        self.assertTrue(self.control.following)
+        self.assertFalse(self.control.gesture_start_allowed)
 
-    def test_wall_returns_to_selected_home_once_and_waits(self):
+    def test_measured_pose_past_hard_wall_holds_even_when_command_inside(self):
+        self.context.boundary_home_speed = 12.
+        self.context.compute_tcp_fk_and_jacobian = lambda robot, q: (
+            np.array([.2, -.16 if q[0] else -.09, .34]), np.eye(3), np.eye(6))
+        snapshot = self.feedback.snapshot
+        self.feedback.snapshot = lambda: dict(snapshot(), actual=np.array([.01, 0., 0., 0., 0., 0.]))
+        self.refresh()
+        self.commands.put(True)
+        self.wait_for(lambda: '超出工作区' in self.status['error'])
+        self.assertFalse(self.control.following)
+        self.assertEqual(self.robot.commands, [])
+
+    def test_table_returns_to_selected_home_once_and_waits(self):
         def move(goal, **opts):
             np.testing.assert_array_equal(goal, self.context.home_joint_pos)
             self.assertTrue(opts['synchronized_home'])
@@ -792,7 +1023,7 @@ class ServoSafetyIntegrationTests(unittest.TestCase):
 
     def test_return_refuses_path_that_dips_below_table(self):
         def fk(robot, q):
-            height = .21 if .08 < q[0] < .12 else .31
+            height = .21 if .08 < q[0] < .12 else .234
             return np.array([.1, 0., height]), np.eye(3), np.eye(6)
         self.exercise_boundary(None, fk)
         self.robot.move_to_joints.assert_not_called()

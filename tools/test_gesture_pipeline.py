@@ -23,7 +23,7 @@ class GesturePipelineTests(unittest.TestCase):
         exec(compile(source, str(source_path), 'exec'), ns)
         module, np = ns['main_module'], ns['np']
         ns['FakeCamera'].max_frames = 1200
-        module.compute_tcp_fk_and_jacobian = lambda robot, q: (np.array([.1, 0, .3]), np.eye(3), np.eye(6))
+        module.compute_tcp_fk_and_jacobian = lambda robot, q: (np.array([.1, 0, .234]), np.eye(3), np.eye(6))
 
         class OpenDetector:
             def __init__(self, *args, **kwargs):
@@ -35,7 +35,7 @@ class GesturePipelineTests(unittest.TestCase):
             def detect(self, image): return 320, 240, self.points
             def close(self): pass
         module.PalmDetector = OpenDetector
-        # Trigger one soft-wall approach on demand and use the real return and
+        # Trigger one approach to the table on demand and use the real return and
         # re-arm state machines with fake motors and uninterrupted open-palm frames.
         boundary = threading.Event()
         contexts = []
@@ -45,11 +45,11 @@ class GesturePipelineTests(unittest.TestCase):
             ctx = context_class(**kwargs)
             contexts.append(ctx)
             return ctx
-        def brake(*_):
+        def velocity(*_):
             if boundary.is_set():
                 boundary.clear()
-                return 0., 'X上限'
-            return 1., ''
+                return np.array([0., 0., -.04, 0., 0., 0.])
+            return np.zeros(6)
         receiver = LiveTelemetryReceiver('gesture-test')
         self.addCleanup(receiver.close)
         handlers, errors = {}, []
@@ -64,7 +64,7 @@ class GesturePipelineTests(unittest.TestCase):
              mock.patch.object(module.signal, 'SIGUSR1', 1001, create=True), \
              mock.patch.object(module.signal, 'SIGUSR2', 1002, create=True), \
              mock.patch.object(module, 'ServoContext', side_effect=setup_context), \
-             mock.patch('robot_follow.control.servo.workspace_braking', side_effect=brake), \
+             mock.patch('robot_follow.control.servo.camera_velocity_to_tcp', side_effect=velocity), \
              mock.patch.object(module.signal, 'signal', side_effect=install):
             thread = threading.Thread(target=run, daemon=True); thread.start()
             visible_at = started_at = None

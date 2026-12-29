@@ -18,6 +18,7 @@ The controller (rebot.controller) does not hardcode any values.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -74,8 +75,27 @@ class ReturnZeroConfig:
     # Minimum return-to-zero time, unit: seconds. / 最短回零时间，单位：秒。
     min_time_s: float = 3.0
 
-    # Hold time after reaching zero, unit: seconds. / 到达零点后保持时间，单位：秒。
+    # Require this much continuous, distinct feedback at zero.
     settle_time_s: float = 0.30
+
+    # Only for normal, measured seven-axis returns. Old configs retain the shared speed.
+    gripper_max_speed_deg_s: float | None = None
+
+    zero_tolerance_deg: float = 1.
+    zero_speed_deg_s: float = 1.
+    zero_span_deg: float = .08
+    zero_timeout_s: float = 3.
+
+    def __post_init__(self):
+        if (not all(type(v) in (float, int) and math.isfinite(v) and v > 0. for v in (
+                self.max_speed_deg_s, self.thermal_max_speed_deg_s, self.min_time_s,
+                self.zero_tolerance_deg, self.zero_speed_deg_s, self.zero_span_deg,
+                self.zero_timeout_s, self.settle_time_s))
+                or self.settle_time_s >= self.zero_timeout_s):
+            raise ValueError('回零速度、时长或零位确认参数无效')
+        speed = self.gripper_max_speed_deg_s
+        if speed is not None and (type(speed) not in (int, float) or not 0 < speed <= 90):
+            raise ValueError("gripper_max_speed_deg_s must be in (0, 90]")
 
 
 # Default motor configuration for the reBot B601-RS:
@@ -127,10 +147,10 @@ class ControllerConfig:
     )
 
     def __post_init__(self) -> None:
-        if self.control_hz <= 0:
+        if not math.isfinite(self.control_hz) or self.control_hz <= 0:
             raise ValueError("control_hz must be greater than 0 / control_hz 必须大于 0")
 
-        if self.telemetry_hz <= 0:
+        if not math.isfinite(self.telemetry_hz) or self.telemetry_hz <= 0:
             raise ValueError("telemetry_hz must be greater than 0 / telemetry_hz 必须大于 0")
 
         if not self.motors:

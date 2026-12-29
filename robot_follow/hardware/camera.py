@@ -7,6 +7,24 @@ from typing import Any, Callable, Protocol
 import numpy as np
 
 
+def stream_options(model: str, fps: int) -> dict[str, int]:
+    """Use the same wrist-camera framing in preview and following."""
+    if model == 'd435i' or (model == 'gemini305' and fps == 60):
+        return dict(width=848, height=480, fps=fps)
+    return dict(fps=fps)
+
+
+def frame_coverage(camera, distance_m):
+    """Return angular and physical RGB spans along the principal axes."""
+    import cv2
+    edges = np.array([[-.5, camera.cy], [camera.width - .5, camera.cy],
+                      [camera.cx, -.5], [camera.cx, camera.height - .5]], dtype=float)
+    rays = cv2.undistortPoints(edges[:, None, :], camera.camera_matrix, camera.dist_coeffs)[:, 0]
+    low = np.array([rays[0, 0], rays[2, 1]])
+    high = np.array([rays[1, 0], rays[3, 1]])
+    return np.degrees(np.arctan(high) - np.arctan(low)), (high - low) * distance_m
+
+
 class DepthCamera(Protocol):
     width: int
     height: int
@@ -24,7 +42,7 @@ class DepthCamera(Protocol):
 class CameraSignature:
     """Parameters that must remain stable while the controller is running."""
     size: tuple[int, int]
-    intrinsics: tuple[float, float, float, float]
+    intrinsics: tuple[float, float, float, float] | None
     serial: str | None
     color: bool | None
     stream: str | None
@@ -33,9 +51,14 @@ class CameraSignature:
 
     @classmethod
     def from_camera(cls, camera: DepthCamera) -> CameraSignature:
-        intrinsics = tuple(float(getattr(camera, key)) for key in ('fx', 'fy', 'cx', 'cy'))
-        if not np.all(np.isfinite(intrinsics)) or intrinsics[0] <= 0 or intrinsics[1] <= 0:
-            raise ValueError('相机内参无效')
+        if getattr(camera, 'image_stream', None) == 'webcam':
+            if not camera.camera_serial or not camera.has_color:
+                raise ValueError('电脑摄像头的设备标识或彩色图像无效')
+            intrinsics = None  # No calibrated projection in relative 2D mode.
+        else:
+            intrinsics = tuple(float(getattr(camera, key)) for key in ('fx', 'fy', 'cx', 'cy'))
+            if not np.all(np.isfinite(intrinsics)) or intrinsics[0] <= 0 or intrinsics[1] <= 0:
+                raise ValueError('相机内参无效')
         size = int(camera.width), int(camera.height)
         if min(size) <= 0:
             raise ValueError('相机分辨率无效')

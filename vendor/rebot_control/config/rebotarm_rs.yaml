@@ -22,9 +22,14 @@ temperatures:
 
 return_zero:
   max_speed_deg_s: 30.0           # Peak speed for normal Esc/Ctrl+C/stop() return-to-zero / 普通 Esc/Ctrl+C/stop() 回零峰值速度
+  gripper_max_speed_deg_s: 90.0  # J7 普通回零，有实测起点时生效
   thermal_max_speed_deg_s: 30.0   # Peak speed for thermal-triggered return-to-zero / 高温触发后的回零峰值速度
   min_time_s: 3.0                 # Minimum return-to-zero duration / 最短回零时间
-  settle_time_s: 0.30             # Hold time after reaching zero / 到达零点后保持时间
+  settle_time_s: 0.30            # 实测零位连续稳定时长，秒
+  zero_tolerance_deg: 1.0        # 各电机允许的绝对误差，度
+  zero_speed_deg_s: 1.0          # 稳定窗口内各轴的平均速度绝对值上限
+  zero_span_deg: 0.08            # 稳定窗口内各轴最大摆幅
+  zero_timeout_s: 3.0            # 普通回零超时进入保护复查，高温或夹爪未到位时保护停机
 
 # reBot B601-RS:
 # J1-J3: RS06, J4-J6: RS00, motor_id 7: gripper (RS00)

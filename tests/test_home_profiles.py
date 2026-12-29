@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import numpy as np
+from hand_fixtures import calibration
 from robot_follow.runtime.home_profiles import profile_path, save_profile, validate_home_samples
 
 
@@ -32,8 +33,8 @@ class HomeProfileTests(unittest.TestCase):
 
     def test_profiles_are_named_and_isolated(self):
         with tempfile.TemporaryDirectory() as tmp:
-            a=save_profile(tmp, '小李', np.zeros(6), [.1, .2, .3])
-            b=save_profile(tmp, '小王', np.ones(6), [.1, .2, .3])
+            a=save_profile(tmp, '小李', np.zeros(6), [.1, .2, .3], calibration())
+            b=save_profile(tmp, '小王', np.ones(6), [.1, .2, .3], calibration())
             self.assertNotEqual(a, b)
             self.assertEqual(json.loads(a.read_text())['name'], '小李')
             self.assertEqual(json.loads(b.read_text())['home_joint_pos'], [1]*6)

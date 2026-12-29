@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
-  const CAMERA_NAMES = Object.freeze({gemini2:'Orbbec Gemini 2', gemini305:'Orbbec Gemini 305', gemini336:'Orbbec Gemini 336', d435i:'RealSense D435i'});
+  const CAMERA_NAMES = Object.freeze({gemini2:'Orbbec Gemini 2', gemini305:'Orbbec Gemini 305', gemini336:'Orbbec Gemini 336', d435i:'RealSense D435i', webcam:'电脑摄像头'});
   $('joints').innerHTML = Array.from({length: 6}, (_, i) => `<div class="joint"><span>J0${i+1}</span><div class="bar"><i id="bar${i}"></i></div><b id="joint${i}">—</b></div>`).join('');
   const host = $('scene'), scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(38, 1, .01, 100);
@@ -12,12 +12,14 @@
   const grid = new THREE.GridHelper(3, 36, 0x505b4d, 0x303a30); grid.position.y=-.002; scene.add(grid);
   const robotFrame = new THREE.Group(); robotFrame.rotation.x = -Math.PI / 2; scene.add(robotFrame);
   let mode = 'monitor';
+  let pausePending = false, pauseGeneration = 0, spaceCaptured = false;
   let controllerState = {running:false, ready:false, stopping:false}, robotActionPending = false, currentFollowing = false, telemetryOnline = false;
   let controllerConnected = false, speedPresets = null, servoFault = false;
   let homeProfiles = [], defaultHome = null, homesLoaded = false, homeSavePending = false, latestActualJoints = null, latestActualAt = 0;
   let gravityState = '', gravityHomeReady = false;
+  let zeroCalibration = null, previewZero = false;
   let initialHomeSelection = null;
-  try { initialHomeSelection = localStorage.getItem('rebot_home_profile') || ''; } catch (_) {}
+  try { initialHomeSelection = localStorage.getItem('rebot_hand_home_profile') || ''; } catch (_) {}
   let robot = null, angle = .72, elevation = .43, distance = 1.8, pointer = null;
   const target = new THREE.Vector3(0,.27,0);
   function view(){camera.position.set(target.x+distance*Math.cos(elevation)*Math.sin(angle),target.y+distance*Math.sin(elevation),target.z+distance*Math.cos(elevation)*Math.cos(angle));camera.lookAt(target);}
@@ -40,6 +42,11 @@
     const wrist = robot && robot.getObjectByName('gripper_end');
     if (!wrist) return;
     const request = ++wristCameraRequest;
+    if (model === 'webcam') {
+      if (wristCameraModel) wrist.remove(wristCameraModel);
+      wristCameraModel = null;
+      return;
+    }
     const camLoader = loader(manager);
     camLoader.packages = {rebot_mount:'/model', twin_camera:'/assets/camera'};
     const paths = {gemini305:'/model/gemini305_centered.urdf', gemini336:'/model/gemini336_level.urdf', gemini2:'/model/gemini2_level.urdf', d435i:'/model/d435i_level.urdf'};
@@ -149,6 +156,7 @@
     $('modeCamera').setAttribute('aria-pressed', String(mode === 'camera'));
     controls.hidden = mode !== 'camera';
     $('robotControls').hidden = mode !== 'monitor';
+    updateRobotButtons();
     $('modeLabel').textContent = mode === 'camera' ? '网页模拟' : '真机控制';
     $('modeNote').textContent = mode === 'camera' ? '模拟动作仅作用于网页模型，不发送运动命令。普通摄像头仅支持平面跟随。' : '真机按钮只控制本网页启动的程序。关节反馈可用时显示实际位置，否则显示指令位置；夹爪模型显示目标指令，非实测。';
     if (mode === 'camera') {
@@ -240,71 +248,234 @@
   window.addEventListener('pagehide', () => stopCamera());
 
   const homeJointInputs = Array.from({length:6}, (_, i) => $('homeJ' + (i + 1)));
-  function setHomeMessage(message, error=false) { $('homeMessage').textContent=message; $('homeMessage').style.color=error ? '#f4a199' : ''; }
+  // Keep the original precision when copying a pose or editing just one joint.
+  let inputDegrees = [];
+  function fillHomeInputs(degrees) {
+    inputDegrees = degrees.slice();
+    homeJointInputs.forEach((input, i) => { input.value = degrees[i]?.toFixed(2) ?? ''; });
+  }
+  homeJointInputs.forEach((input, i) => input.addEventListener('input', () => {
+    inputDegrees[i] = undefined;
+  }));
+  function setHomeMessage(message, error=false) {
+    const output = $('homeMessage');
+    if ($('manualHome').open && !controllerState.running) $('manualHome').after(output);
+    else $('homeEditor').append(output);
+    output.textContent = message;
+    output.style.color = error ? '#f4a199' : '';
+  }
+  function selectedHome() {
+    const id = $('homeProfile').value;
+    return id ? homeProfiles.find(item => item.id === id) : defaultHome;
+  }
+  function homeError() {
+    if (!homesLoaded || !zeroCalibration) return '正在读取 HOME 和关节限位';
+    if (zeroCalibration.error) return zeroCalibration.error;
+    const profile = selectedHome();
+    if (!profile && !homeProfiles.length) return '首次使用，请输入名称和六轴绝对角，或通过重力示教保存 HOME。';
+    return profile ? profile.error || '' : '请选择 HOME 或新建起始位置';
+  }
+  function selectPreview(zero) {
+    previewZero = zero;
+    $('previewHome').setAttribute('aria-pressed', String(!zero && !homeError()));
+    $('previewZero').setAttribute('aria-pressed', String(zero));
+    $('robotSafetyConfirm').checked = false;
+    updateRobotButtons();
+    if (!controllerState.running && mode === 'monitor') showHomePreview();
+  }
+  function showSelection(message = '') {
+    const profile = selectedHome();
+    const error = zeroCalibration?.error ? '' : homeError();
+    $('homeMessage').textContent = '';
+    $('homeSelectionMessage').classList.toggle('error', !!message || !!profile?.error);
+    $('homeSelectionMessage').textContent = message || error;
+    // The saved destination stays visible even while previewing motor zero.
+    const angles = homeError() ? [] : profile.degrees;
+    $('homeAngles').hidden = !angles.length;
+    $('homeAngles').replaceChildren(...angles.map((angle, i) => {
+      const cell = document.createElement('div');
+      const joint = document.createElement('dt'), value = document.createElement('dd');
+      joint.textContent = 'J' + (i + 1);
+      value.textContent = angle.toFixed(2) + '°';
+      cell.append(joint, value);
+      return cell;
+    }));
+    fillHomeInputs(angles);
+    $('homeName').value = profile?.id && angles.length ? profile.name : '';
+    selectPreview(false);
+  }
   async function loadHomes(selected=null) {
     try {
-      const response=await fetch('/api/home',{cache:'no-store'}), data=await response.json();
-      if(!response.ok) throw Error(data.error || 'HOME 列表读取失败');
-      const prior=selected===null ? (initialHomeSelection ?? $('homeProfile').value) : selected;
-      initialHomeSelection=null;
-      if(!Array.isArray(data.profiles)) throw Error('HOME 列表无效');
-      homeProfiles=data.profiles; defaultHome=data.default || null; homesLoaded=true;
-      $('homeProfile').replaceChildren(new Option('项目默认 HOME',''));
-      for(const item of homeProfiles) $('homeProfile').add(new Option(item.name,item.id));
-      $('homeProfile').value=homeProfiles.some(item=>item.id===prior) ? prior : '';
-      $('homeSelectionMessage').textContent=prior && !$('homeProfile').value ? '之前选择的 HOME 已不存在，请重新选择并检查默认 HOME。' : '';
-      if(prior && !$('homeProfile').value){try { localStorage.removeItem('rebot_home_profile'); } catch (_) {}}
-      updateRobotButtons(); return true;
-    } catch(error) { homesLoaded=false; $('homeSelectionMessage').textContent=error.message; updateRobotButtons(); return false; }
+      const response = await fetch('/api/home', {cache:'no-store'}), data = await response.json();
+      if (!response.ok) throw Error(data.error || 'HOME 列表读取失败');
+      const prior = selected === null ? (initialHomeSelection ?? $('homeProfile').value) : selected;
+      initialHomeSelection = null;
+      if (!Array.isArray(data.profiles) || !data.zero) throw Error('HOME 或零点信息无效');
+      homeProfiles = data.profiles;
+      defaultHome = data.default;
+      zeroCalibration = data.zero;
+      homesLoaded = true;
+      const limits = zeroCalibration.j6_limits_deg;
+      const origin = zeroCalibration.zero_changed_at ? '自定义零点' :
+        zeroCalibration.model_joints?.some(v => v !== 0) ? '固定零点 · 已应用模型修正' : '固定零点 · 六轴无偏移';
+      const source = zeroCalibration.j6_limit_source === 'measured' ? '模型与实测' : '模型';
+      $('zeroCalibration').textContent = zeroCalibration.error ||
+        origin + ' · J6 ' + source + '软限位 ' + limits.map(v => v.toFixed(1) + '°').join(' 至 ');
+      $('zeroCalibration').classList.toggle('error', !!zeroCalibration.error);
+      const label = item => item.name + (item.error ? '（待核实）' : '');
+      const empty = !defaultHome && !homeProfiles.length;
+      const prompt = empty ? '请先设置 HOME' : '请选择 HOME';
+      $('homeProfile').replaceChildren(new Option(defaultHome ? label(defaultHome) : prompt, ''));
+      for (const item of homeProfiles) $('homeProfile').add(new Option(label(item), item.id));
+      const onlyHome = !prior && !defaultHome && homeProfiles.length === 1 && !homeProfiles[0].error
+        ? homeProfiles[0].id : '';
+      $('homeProfile').value = homeProfiles.some(item => item.id === prior) ? prior : onlyHome;
+      const missing = prior && !$('homeProfile').value;
+      if (missing) { try { localStorage.removeItem('rebot_hand_home_profile'); } catch (_) {} }
+      if (empty) $('homeEditor').open = $('manualHome').open = true;
+      showSelection(missing && !empty ? '之前选择的 HOME 已不存在，请重新选择。' : '');
+      return !missing;
+    } catch (error) {
+      homesLoaded = false;
+      zeroCalibration = null;
+      $('homeAngles').hidden = true;
+      $('zeroCalibration').textContent = '';
+      $('homeSelectionMessage').classList.add('error');
+      $('homeSelectionMessage').textContent = error.message;
+      updateRobotButtons();
+      return false;
+    }
   }
-  $('homeProfile').addEventListener('change',()=>{
-    try { localStorage.setItem('rebot_home_profile', $('homeProfile').value); } catch (_) {}
-    const profile=homeProfiles.find(item=>item.id===$('homeProfile').value);
-    if(profile){$('homeName').value=profile.name;homeJointInputs.forEach((input,i)=>input.value=profile.degrees[i].toFixed(2));}
-    $('homeSelectionMessage').textContent='';
-    $('robotSafetyConfirm').checked=false;updateRobotButtons();
-    if (!controllerState.running) update();
+  $('homeProfile').addEventListener('change', () => {
+    try { localStorage.setItem('rebot_hand_home_profile', $('homeProfile').value); } catch (_) {}
+    showSelection();
   });
+  $('previewHome').addEventListener('click', () => selectPreview(false));
+  $('previewZero').addEventListener('click', () => selectPreview(true));
   $('homeCapture').addEventListener('click',()=>{
     if(!controllerState.running || !latestActualJoints || Date.now()-latestActualAt>300){setHomeMessage('没有新鲜的实际关节反馈，无法填入。',true);return;}
-    homeJointInputs.forEach((input,i)=>input.value=(latestActualJoints[i]*180/Math.PI).toFixed(2));
-    setHomeMessage('已填入实际角度；退出真机程序后可保存。');
+    fillHomeInputs(latestActualJoints.map(value => value * 180 / Math.PI));
+    setHomeMessage('已填入实际角度，退出真机程序后可保存。');
   });
   $('homeSave').addEventListener('click',async()=>{
-    const name=$('homeName').value.trim(), degrees=homeJointInputs.map(input=>input.value.trim()==='' ? NaN : Number(input.value));
+    const name=$('homeName').value.trim();
+    const degrees=homeJointInputs.map((input,i)=>input.value.trim()==='' ? NaN : inputDegrees[i] ?? Number(input.value));
     if(!name || degrees.some(value=>!Number.isFinite(value))){setHomeMessage('请输入名称和六个有效角度。',true);return;}
     if(homeProfiles.some(item=>item.name===name) && !window.confirm('同名 HOME 已存在，确认替换？')) return;
     homeSavePending=true;updateRobotButtons();
     try{
-      const response=await fetch('/api/home/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,degrees})});
+      const response=await fetch('/api/home/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,degrees,calibration_id:zeroCalibration.calibration_id})});
       const data=await response.json();if(!response.ok)throw Error(data.error || '保存失败');
       const loaded=await loadHomes(data.id);$('robotSafetyConfirm').checked=false;
-      if(loaded){try { localStorage.setItem('rebot_home_profile', data.id); } catch (_) {}
+      if(loaded){try { localStorage.setItem('rebot_hand_home_profile', data.id); } catch (_) {}
         setHomeMessage('已保存并选择该 HOME，下次初始化使用。');}
     }catch(error){setHomeMessage(error.message,true);}finally{homeSavePending=false;updateRobotButtons();}
   });
   function robotMessage(value, error = false) { $('robotMessage').textContent = value; $('robotMessage').classList.toggle('error', error); }
+  let holdDefaultModel = null;
+  const wristSpeeds = new Map([['d435i', 'configured']]);
+  const wristSpeedOptions = [...$('robotSpeed').options];
+  function showWristSpeeds() {
+    const select = $('robotSpeed');
+    const labels = {slow:'低速', medium:'标准', fast:'快速', configured:'高速'};
+    if (holdDefaultModel === 'd435i' && speedPresets?.d435i) {
+      select.replaceChildren(...Object.keys(labels).filter(key => speedPresets.d435i[key]).map(key =>
+        new Option(labels[key] + ' · ' + Math.round(speedPresets.d435i[key].max_vel * 100) + ' cm/s', key)));
+    } else {
+      select.replaceChildren(...wristSpeedOptions);
+    }
+    select.value = (controllerState.running && controllerState.speed_mode)
+      || wristSpeeds.get(holdDefaultModel) || 'medium';
+  }
+  function loadDistanceOptions() {
+    const range = speedPresets?.d435i_distance;
+    const select = $('d435iDistance');
+    if (!range) {
+      select.replaceChildren(new Option('请重启网页服务并刷新以选择距离', ''));
+      return;
+    }
+    // Approximate spans from this camera's 848 x 480 RGB calibration.
+    const choices = range.choices_cm.map(cm => {
+      const width = Math.round(cm * 848 / 605.36), height = Math.round(cm * 480 / 603.80);
+      return new Option(cm + ' cm  ·  约 ' + width + ' × ' + height + ' cm', String(cm));
+    });
+    select.replaceChildren(...choices);
+    select.value = String(controllerState.distance_cm ?? range.default_cm);
+  }
+  function updatePalmDistance(state) {
+    const valid = controllerState.ready && controllerState.camera_model === 'd435i'
+      && state?.online && Number.isFinite(state.palm_distance_cm);
+    $('palmDistanceLive').textContent = valid ? state.palm_distance_cm.toFixed(1) + ' cm' : '—';
+  }
+  const customWebcamSpeed = () => holdDefaultModel === 'webcam' && $('robotSpeed').value === 'custom';
+  function showWebcamSpeeds() {
+    const presets = speedPresets?.webcam;
+    const selected = controllerState.running ? controllerState.speed_mode : 'slow';
+    const options = Object.entries(presets || {}).map(([key, value]) =>
+      new Option(Math.round(value.max_vel * 100) + ' cm/s', key));
+    if (presets?.fast) {
+      options.push(new Option('自定义', 'custom'));
+      $('webcamSpeedValue').max = String(Math.round(presets.fast.max_vel * 100));
+    }
+    $('robotSpeed').replaceChildren(...options);
+    $('robotSpeed').value = selected || 'slow';
+  }
+  const webcamActive = () => controllerState.running && controllerState.camera_model === 'webcam';
+  let heartbeatPending = false;
+  async function webcamHeartbeat() {
+    if (heartbeatPending || !webcamActive() || !controllerState.ready || document.hidden ||
+        mode !== 'monitor' || controllerState.stopping) return;
+    heartbeatPending = true;
+    try {
+      const response = await fetch('/api/robot/webcam-heartbeat', {method:'POST',
+        headers:{'Content-Type':'application/json'}, body:'{}'});
+      if (!response.ok) throw Error('heartbeat');
+    } catch (_) {
+      robotMessage('电脑摄像头控制连接中断，请核对真机暂停状态。', true);
+    } finally { heartbeatPending = false; }
+  }
+  setInterval(webcamHeartbeat, 250);
+  const pauseOnHide = () => { if (webcamActive() && controllerState.ready) pauseRobot(); };
+  document.addEventListener('visibilitychange', () => { if (document.hidden) pauseOnHide(); });
+  window.addEventListener('pagehide', pauseOnHide);
   const motionFields = {gain:'robotGain', gain_x:'robotGainX', max_vel:'robotMaxVel'};
   function showMotion(settings) {
     for (const [key, id] of Object.entries(motionFields)) $(id).value = settings?.[key] ?? '';
+    if (holdDefaultModel === 'webcam' && settings?.max_vel != null) {
+      $('webcamSpeedValue').value = String(Math.round(settings.max_vel * 100));
+    }
   }
   function selectSpeedPreset() {
     if (speedPresets) {
       const model = $('robotCameraDevice').selectedOptions[0]?.dataset.model;
-      const presets = model === 'gemini305' ? speedPresets.gemini305 : speedPresets.presets;
-      showMotion(presets[$('robotSpeed').value]);
+      const presets = speedPresets[model] || speedPresets.presets;
+      if (customWebcamSpeed()) {
+        showMotion({...presets.slow, max_vel:Number($('webcamSpeedValue').value) / 100});
+      } else {
+        showMotion(presets[$('robotSpeed').value]);
+      }
     }
     $('robotSafetyConfirm').checked = false;
     $('robotParameterHint').textContent = '切换档位加载预设；修改在下次初始化时生效。普通 HOME 速度上限约 28.65°/s，近限位恢复为 4°/s。';
+    if (holdDefaultModel === 'webcam') {
+      $('robotParameterHint').textContent = '相对目标最多偏移 10 cm。跟随速度设置不影响初始化、回零或夹爪。';
+    } else if (holdDefaultModel === 'd435i') {
+      $('robotParameterHint').textContent = '手靠近画面边缘时优先回中，靠近圈心时减速。速度和目标距离在初始化时生效。';
+    }
     updateRobotButtons();
   }
   $('robotSpeed').addEventListener('change', selectSpeedPreset);
+  $('webcamSpeedValue').addEventListener('input', () => {
+    $('robotSafetyConfirm').checked = false;
+    $('robotMaxVel').value = String(Number($('webcamSpeedValue').value) / 100);
+    updateRobotButtons();
+  });
   for (const id of Object.values(motionFields)) $(id).addEventListener('input', () => {
     $('robotSafetyConfirm').checked = false;
     $('robotParameterHint').textContent = '参数已调整；仅在下次初始化时生效。';
     updateRobotButtons();
   });
-  for (const id of ['robotGripper', 'robotCameraDevice', 'robotCameraFps', 'robotStationaryHold']) $(id).addEventListener('change', () => {
+  for (const id of ['robotGripper', 'robotCameraDevice', 'robotCameraFps', 'd435iDistance', 'robotStationaryHold']) $(id).addEventListener('change', () => {
     $('robotSafetyConfirm').checked = false;
     updateRobotButtons();
   });
@@ -313,6 +484,9 @@
       const response = await fetch('/api/robot/presets', {cache:'no-store'}), data = await response.json();
       if (!response.ok) throw Error(data.error || '读取速度配置失败');
       speedPresets = data;
+      loadDistanceOptions();
+      if (holdDefaultModel === 'webcam') showWebcamSpeeds();
+      else showWristSpeeds();
       const revision = $('robotRevision');
       revision.hidden = !data.revision;
       revision.textContent = data.revision ? '设备版本 ' + data.revision.slice(0, 8) : '';
@@ -325,27 +499,49 @@
     const gravityMode = active && controllerState.process_mode === 'gravity';
     const savingPose = controllerState.home_save?.state === 'returning';
     const unavailable = !controllerConnected || robotActionPending || homeSavePending || savingPose;
-    $('robotStart').disabled = unavailable || !speedPresets || !homesLoaded || active || !$('robotCameraDevice').value || !$('robotSafetyConfirm').checked;
-    $('robotStartReason').textContent = !controllerConnected ? '网页服务未连接' : savingPose ? '正在回零并保存姿态' : robotActionPending || homeSavePending ? '正在处理请求' : active ? '机械臂程序正在运行' : !speedPresets ? '速度配置尚未就绪' : !homesLoaded ? 'HOME 列表尚未就绪' : !$('robotCameraDevice').value ? '请选择已连接的相机' : !$('robotSafetyConfirm').checked ? '请先确认 HOME 路径和硬件急停' : '';
-    $('robotSpeed').disabled = unavailable || !speedPresets || active;
+    // Keep an inactive camera placeholder clear of the wrist in pose previews.
+    $('liveCameraFrame').parentElement.classList.toggle('pose-only',
+      mode === 'monitor' && homesLoaded && !active && !controllerState.preview_running);
+    const needsCalibration = !homesLoaded || !zeroCalibration || !!zeroCalibration.error;
+    const startBlock = homeError() || (previewZero ? '请切回 HOME 预览并确认路径' : '');
+    $('previewHome').disabled = unavailable || active || !!homeError() || !selectedHome()?.model_joints;
+    $('previewZero').disabled = unavailable || active || !zeroCalibration?.model_joints;
+    const webcam = holdDefaultModel === 'webcam';
+    const wristRGB = holdDefaultModel === 'd435i';
+    const needsRestart = speedPresets && ((webcam && !speedPresets.webcam?.fast)
+      || (wristRGB && !speedPresets.d435i_distance));
+    $('d435iDistance').disabled = !wristRGB || unavailable || active || !speedPresets || needsRestart;
+    const custom = customWebcamSpeed();
+    $('webcamCustomSpeed').hidden = !custom;
+    $('webcamSpeedValue').disabled = !custom || unavailable || active || needsRestart;
+    $('webcamSpeedHint').hidden = !webcam;
+    if (webcam) {
+      $('webcamSpeedHint').textContent = needsRestart ? '请重启网页服务并刷新，加载可选速度。'
+        : active ? '运行时速度已锁定。退出后可重新选择。'
+        : custom ? '可填写 1 至 ' + $('webcamSpeedValue').max + ' cm/s，在下次初始化时生效。'
+        : '所选值为末端跟随速度上限，默认 10 cm/s。';
+    }
+    $('robotStart').disabled = unavailable || !speedPresets || needsRestart || !!startBlock || active || !$('robotCameraDevice').value || !$('robotSafetyConfirm').checked;
+    $('robotStartReason').textContent = !controllerConnected ? '网页服务未连接' : savingPose ? '正在回零并保存姿态' : robotActionPending || homeSavePending ? '正在处理请求' : active ? '机械臂程序正在运行' : needsRestart ? '请重启网页服务并刷新，加载相机的新跟随设置' : !speedPresets ? '速度配置尚未就绪' : startBlock ? startBlock : !$('robotCameraDevice').value ? '请选择已连接的相机' : !$('robotSafetyConfirm').checked ? '请先确认 HOME 路径和硬件急停' : '';
+    $('robotSpeed').disabled = unavailable || !speedPresets || active || needsRestart;
     $('robotGripper').disabled = unavailable || active;
-    $('robotStationaryHold').disabled = unavailable || active;
-    $('homeProfile').disabled = unavailable || active;
-    $('homeSave').disabled = unavailable || active;
+    $('robotStationaryHold').disabled = unavailable || active || ['gemini305', 'd435i', 'webcam'].includes(holdDefaultModel);
+    $('homeProfile').disabled = unavailable || active || !homesLoaded || (!defaultHome && !homeProfiles.length);
+    $('homeSave').disabled = unavailable || needsCalibration || active;
     $('homeName').disabled = unavailable || (active && !gravityMode);
     homeJointInputs.forEach(input=>input.disabled=unavailable || active);
     $('homeCapture').disabled = unavailable || !active || !telemetryOnline || !latestActualJoints || Date.now()-latestActualAt>300;
-    $('robotSafetyConfirm').disabled = unavailable || active;
-    for (const id of Object.values(motionFields)) $(id).disabled = unavailable || !speedPresets || active;
+    $('robotSafetyConfirm').disabled = unavailable || active || !!startBlock;
+    for (const id of Object.values(motionFields)) $(id).disabled = unavailable || !speedPresets || active || holdDefaultModel === 'webcam';
     $('gravitySave').disabled = unavailable || !gravityMode || !ready || servoFault || controllerState.gravity_fault || !gravityHomeReady || !latestActualJoints || Date.now()-latestActualAt>300;
-    $('gravityConfirm').disabled = unavailable || active;
-    $('gravityStart').disabled = unavailable || active || !$('gravityConfirm').checked;
+    $('gravityConfirm').disabled = unavailable || needsCalibration || active;
+    $('gravityStart').disabled = unavailable || needsCalibration || active || !$('gravityConfirm').checked;
     $('gravityStatus').textContent = gravityMode ? ((servoFault || controllerState.gravity_fault) ? '反馈异常：请支撑机械臂并检查硬件急停' : controllerState.stopping ? '正在回零' : !ready ? '正在启动' : ({STARTUP:'正在过渡', FOLLOW:'正在手推', LOCKED:gravityHomeReady?'已锁定，可保存姿态':'等待关节稳定'}[gravityState] || '等待反馈')) : '示教未启动';
     if(gravityMode && !gravityHomeReady) $('homeCapture').disabled = true;
-    $('robotFollow').disabled = unavailable || gravityMode || !ready || !telemetryOnline || currentFollowing || servoFault;
-    $('robotPause').disabled = unavailable || gravityMode || !ready || servoFault;
+    $('robotFollow').disabled = unavailable || pausePending || gravityMode || !ready || !telemetryOnline || currentFollowing || servoFault;
+    $('robotPause').disabled = pausePending || gravityMode || !ready || servoFault;
     $('robotStop').textContent = gravityMode ? '结束示教并回零' : '退出并回零';
-    $('robotStop').disabled = unavailable || !active || controllerState.stopping;
+    $('robotStop').disabled = !controllerConnected || robotActionPending || !active || controllerState.stopping;
     $('modeCamera').disabled = active || robotActionPending;
     $('robotCameraDevice').disabled = unavailable || active || controllerState.preview_running;
     $('robotCameraFps').disabled = unavailable || active;
@@ -353,24 +549,50 @@
     $('robotCameraToggle').disabled = unavailable || active;
     $('robotCameraToggle').textContent = controllerState.preview_running ? '关闭摄像头' : '打开摄像头';
   }
+  // Pause can overtake a slow start request. Never queue it behind a UI refresh.
+  async function pauseRobot() {
+    if (mode !== 'monitor' || !controllerState.running || controllerState.stopping ||
+        controllerState.process_mode === 'gravity' || pausePending) return;
+    pauseGeneration++;
+    pausePending = true;
+    updateRobotButtons();
+    robotMessage('正在请求暂停，等待控制器反馈…');
+    try {
+      const response = await fetch('/api/robot/follow', {method:'POST', keepalive:true,
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify({enabled:false})});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || '暂停请求失败');
+      robotMessage(result.message + '，请核对跟随状态。');
+    } catch (error) { robotMessage('暂停未确认，请检查真机。' + error.message, true); }
+    finally { pausePending = false; updateRobotButtons(); }
+  }
   async function robotAction(action, body = {}) {
-    if (mode !== 'monitor' || robotActionPending) return;
+    if (mode !== 'monitor' || robotActionPending || (action === 'follow' && pausePending)) return;
+    const generation = pauseGeneration;
     robotActionPending = true; updateRobotButtons();
     try {
       const response = await fetch('/api/robot/' + action, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || '请求失败');
-      robotMessage(result.message);
+      if (action === 'follow' && generation !== pauseGeneration) {
+        // Also cover a start POST that arrived at the server after the pause.
+        await pauseRobot();
+      } else {
+        robotMessage(result.message);
+      }
       await updateController();
     } catch (error) { robotMessage(error.message, true); }
     finally { robotActionPending = false; updateRobotButtons(); }
   }
   $('robotStart').addEventListener('click', () => {
+    if (customWebcamSpeed() && !$('webcamSpeedValue').reportValidity()) return;
     for (const id of Object.values(motionFields)) if (!$(id).reportValidity()) return;
     const motion = Object.fromEntries(Object.entries(motionFields).map(([key, id]) => [key, Number($(id).value)]));
+    if (customWebcamSpeed()) motion.max_vel = Number($('webcamSpeedValue').value) / 100;
     const model = $('robotCameraDevice').selectedOptions[0]?.dataset.model || 'gemini336';
     const fps = model === 'gemini305' ? Number($('robotCameraFps').value) : undefined;
-    robotAction('start', {speed:$('robotSpeed').value, gripper:$('robotGripper').value === 'gesture', serial:$('robotCameraDevice').value || null, camera:model, fps, motion, home_profile:$('homeProfile').value, stationary_joint_hold:$('robotStationaryHold').checked, confirm_home:$('robotSafetyConfirm').checked});
+    const distance_cm = model === 'd435i' ? Number($('d435iDistance').value) : undefined;
+    robotAction('start', {speed:$('robotSpeed').value, gripper:$('robotGripper').value === 'gesture', serial:$('robotCameraDevice').value || null, camera:model, fps, distance_cm, motion, home_profile:$('homeProfile').value, stationary_joint_hold:$('robotStationaryHold').checked, confirm_home:$('robotSafetyConfirm').checked});
   });
   $('robotSafetyConfirm').addEventListener('change', updateRobotButtons);
   $('gravityConfirm').addEventListener('change', updateRobotButtons);
@@ -390,9 +612,19 @@
     finally { homeSavePending = false; updateRobotButtons(); }
   });
   $('robotFollow').addEventListener('click', () => robotAction('follow', {enabled:true}));
-  $('robotPause').addEventListener('click', () => robotAction('follow', {enabled:false}));
+  $('robotPause').addEventListener('click', pauseRobot);
   $('robotStop').addEventListener('click', () => robotAction('shutdown'));
+  const isSpace = event => event.code === 'Space' || event.key === ' ';
   document.addEventListener('keydown', event => {
+    // A focused button otherwise receives a synthetic click on Space release
+    // (including "退出并回零"). Suppress repeats as well as the first keydown.
+    if (isSpace(event) && mode === 'monitor' && controllerState.running &&
+        controllerState.process_mode !== 'gravity') {
+      event.preventDefault();
+      spaceCaptured = true;
+      if (!event.repeat && controllerState.ready && !controllerState.stopping) pauseRobot();
+      return;
+    }
     if (mode !== 'monitor' || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
     const tag = event.target?.tagName;
     if ((tag === 'INPUT' || tag === 'TEXTAREA' || event.target?.isContentEditable) && event.key !== 'Escape') return;
@@ -400,20 +632,33 @@
       event.preventDefault(); if (!$('robotStop').disabled) $('robotStop').click();
     } else if ((event.key === 'r' || event.key === 'R') && tag !== 'SELECT') {
       event.preventDefault(); if (!$('robotFollow').disabled) $('robotFollow').click();
-    } else if ((event.code === 'Space' || event.key === ' ') && tag !== 'SELECT') {
-      event.preventDefault();
-      if (!$('robotPause').disabled) $('robotPause').click();
     }
-  });
+  }, true);
+  document.addEventListener('keyup', event => {
+    if (isSpace(event) && spaceCaptured) {
+      event.preventDefault();
+      spaceCaptured = false;
+    }
+  }, true);
+  window.addEventListener('blur', () => { spaceCaptured = false; });
   async function refreshRobotCameras() {
     try {
       const response = await fetch('/api/cameras', {cache:'no-store'}), data = await response.json();
       if (!response.ok) throw Error(data.error || '无法查找相机');
-      const select = $('robotCameraDevice'), selected = select.value;
+      const select = $('robotCameraDevice'), selected = controllerState.camera_serial || select.value;
       select.replaceChildren();
       if (!data.cameras.length) select.add(new Option('未找到支持的相机', ''));
-      data.cameras.forEach(camera => { const option = new Option(`${CAMERA_NAMES[camera.model] || camera.name} · ${camera.serial}`, camera.serial); option.dataset.model = camera.model; select.add(option); });
+      data.cameras.forEach(camera => {
+        const detail = camera.model === 'webcam' ? camera.name + ' · ' + camera.serial.slice(-4) : camera.serial;
+        const option = new Option((CAMERA_NAMES[camera.model] || camera.name) + ' · ' + detail, camera.serial);
+        option.dataset.model = camera.model;
+        select.add(option);
+      });
       if ([...select.options].some(option => option.value === selected)) select.value = selected;
+      else if (!selected) {
+        const wrist = [...select.options].find(option => option.dataset.model === 'd435i');
+        if (wrist) select.value = wrist.value;
+      }
       $('robotCameraMessage').textContent = data.cameras.length ? '预览不连接机械臂，可在初始化前检查画面。' : '请连接受支持的相机后刷新。';
       updateSelectedCamera(); updateRobotButtons();
     } catch (error) { $('robotCameraMessage').textContent = '相机列表不可用：' + error.message; }
@@ -431,29 +676,60 @@
     } catch (error) { $('robotCameraMessage').textContent = error.message; return false; }
     finally { robotActionPending = false; updateRobotButtons(); }
   }
-  let holdDefaultModel = null;
   function updateSelectedCamera() {
     const model = $('robotCameraDevice').selectedOptions[0]?.dataset.model;
+    $('palmRingHelp').hidden = model !== 'webcam' && model !== 'd435i';
+    $('d435iRange').hidden = model !== 'd435i';
     if (!model) return;
     const name = CAMERA_NAMES[model];
     if (!name) return;
+    const webcam = model === 'webcam';
+    $('ringOrigin').textContent = webcam
+      ? '圈心随末端指令位置移动。目标距起点最多 10 cm，角度按 60° 水平视场估算。'
+      : '圈心对准 D435i 光轴。掌心接近画面边缘时，优先左右和上下跟随。';
     if (model !== holdDefaultModel) {
+      if (holdDefaultModel && holdDefaultModel !== 'webcam') wristSpeeds.set(holdDefaultModel, $('robotSpeed').value);
       holdDefaultModel = model;
+      if (webcam) showWebcamSpeeds();
+      else showWristSpeeds();
+      $('webcamGuide').hidden = !webcam;
+      $('wristGuide').hidden = webcam;
+      $('robotMotionFields').hidden = webcam;
+      $('robotMotionLimits').hidden = webcam;
+      if (webcam) $('robotParameterHint').textContent = '相对目标最多偏移 10 cm。跟随速度设置不影响初始化、回零或夹爪。';
       if (!controllerState.running && speedPresets) selectSpeedPreset();
-      $('robotStationaryHold').checked = controllerState.running && typeof controllerState.stationary_joint_hold === 'boolean'
-        ? controllerState.stationary_joint_hold : (model === 'gemini305' || model === 'gemini336');
+      const hold = $('robotStationaryHold');
+      const automaticHold = model === 'gemini305' || model === 'd435i' || webcam;
+      hold.closest('.robot-hold-setting').hidden = automaticHold;
+      hold.checked = !automaticHold && (controllerState.running && typeof controllerState.stationary_joint_hold === 'boolean'
+        ? controllerState.stationary_joint_hold : model === 'gemini336');
     }
     if (mode === 'monitor') $('previewTitle').textContent = name;
     $('realCameraImage').alt = name + ' 实时画面';
     $('robotCameraFpsLabel').hidden = model !== 'gemini305';
     $('cameraName').textContent = name;
-    $('cameraMount').textContent = 'CAD 名义位姿 · 跟随前请核对安装';
+    $('cameraMount').textContent = webcam ? '电脑固定安装 · 镜像预览 · Y/Z 平面' : 'CAD 名义位姿 · 跟随前请核对安装';
+    $('liveCameraFrame').classList.toggle('webcam-real', webcam);
     showWristCamera(model);
   }
   $('robotCameraDevice').addEventListener('change', updateSelectedCamera);
   $('robotCameraRefresh').addEventListener('click', refreshRobotCameras);
   $('robotCameraToggle').addEventListener('click', () => cameraPreviewAction(controllerState.preview_running ? 'stop' : 'start'));
   refreshRobotCameras();
+
+  function showReturnStatus(state) {
+    const {zero, thermal} = state;
+    const status = $('zeroStatus');
+    status.hidden = !zero;
+    status.textContent = zero?.message || '';
+    status.classList.toggle('error', ['protecting', 'fault', 'residual', 'abort'].includes(zero?.phase));
+    const warning = $('thermalStatus');
+    warning.hidden = !thermal;
+    if (thermal) {
+      const label = {warning:'温度预警', return:'高温回零', disconnect:'高温紧急停机'}[thermal.action];
+      warning.textContent = label + ' · ' + thermal.joint + ' ' + thermal.celsius.toFixed(1) + '°C';
+    }
+  }
 
   async function updateController() {
     try {
@@ -462,11 +738,24 @@
       const state = await response.json(), old = controllerState;
       controllerConnected = true;
       controllerState = state;
+      const cameraSelect = $('robotCameraDevice');
+      if (state.camera_serial && cameraSelect.value !== state.camera_serial && state.camera_model) {
+        if (![...cameraSelect.options].some(o => o.value === state.camera_serial)) {
+          const current = new Option(CAMERA_NAMES[state.camera_model] + ' · 使用中', state.camera_serial);
+          current.dataset.model = state.camera_model;
+          cameraSelect.add(current);
+        }
+        cameraSelect.value = state.camera_serial;
+        updateSelectedCamera();
+      }
+      showReturnStatus(state);
       if (state.running && !old.running) {
+        selectPreview(false);
         $('gravityConfirm').checked = false;
         $('robotSafetyConfirm').checked = false;
         if (state.speed_mode) $('robotSpeed').value = state.speed_mode;
         if (state.camera_fps) $('robotCameraFps').value = String(state.camera_fps);
+        if (state.distance_cm != null) $('d435iDistance').value = String(state.distance_cm);
         if (typeof state.stationary_joint_hold === 'boolean') $('robotStationaryHold').checked = state.stationary_joint_hold;
         if(state.process_mode !== 'gravity') {
           showMotion(state.motion_settings);
@@ -476,7 +765,7 @@
       if (state.home_save?.state === 'saved' && old.home_save?.state !== 'saved') {
         const loaded = await loadHomes(state.home_save.id);
         if (loaded) {
-          try { localStorage.setItem('rebot_home_profile', state.home_save.id); } catch (_) {}
+          try { localStorage.setItem('rebot_hand_home_profile', state.home_save.id); } catch (_) {}
           $('robotSafetyConfirm').checked = false;
           setHomeMessage('姿态已保存并选中；初始化前请确认路径和相机。');
         }
@@ -493,7 +782,7 @@
       updateRobotButtons();
     } catch (_) {
       controllerConnected = false;
-      controllerState = {running:false, ready:false, stopping:false};
+      // Retain the last active state so a failed poll never disables Space.
       updateRobotButtons();
       robotMessage('网页服务未连接，无法操作真机。', true);
     }
@@ -549,22 +838,34 @@
 
   function showHomePreview() {
     if (!controllerConnected || controllerState.running) return false;
-    const profile = $('homeProfile').value ? homeProfiles.find(item => item.id === $('homeProfile').value) : defaultHome;
+    if (!previewZero && homeError()) {
+      // Never display relative or incompatible coordinates as absolute angles.
+      for (let i = 0; i < 6; ++i) {
+        $('joint'+i).textContent = '—';
+        $('bar'+i).style.width = '0%';
+      }
+      monitorTarget = null;
+      return false;
+    }
+    const profile = previewZero ? {model_joints:zeroCalibration?.model_joints, degrees:Array(6).fill(0)} : selectedHome();
     if (!profile || !Array.isArray(profile.model_joints) || profile.model_joints.length !== 6 ||
         !profile.model_joints.every(Number.isFinite) || !Array.isArray(profile.degrees) || profile.degrees.length !== 6 || !profile.degrees.every(Number.isFinite)) return false;
     monitorTarget = profile.model_joints.slice();
-    if (!monitorJoints) monitorJoints = monitorTarget.slice();
+    if (!monitorJoints || matchMedia('(prefers-reduced-motion: reduce)').matches) monitorJoints = monitorTarget.slice();
     profile.degrees.forEach((degrees, i) => {
       $('joint'+i).textContent = degrees.toFixed(1)+'°';
       $('bar'+i).style.width = Math.min(100, Math.abs(degrees)/180*100)+'%';
     });
-    $('source').textContent = 'HOME 姿态预览（非实际位置）';
-    $('follow').textContent = 'HOME 模型预览';
+    const label = previewZero ? '电机零位' : 'HOME';
+    $('source').textContent = label + (zeroCalibration?.error ? ' 参考预览 · 待核实' : ' 姿态预览（非实际位置）');
+    $('follow').textContent = label + ' 模型预览';
     return true;
   }
 
   let stateRequestPending = false;
-  const motionLabels = {full:'完整跟随', planar:'平面跟随', prediction:'短时预测', waiting:'等待重识别', hold:'保持位置', following:'正在跟随'};
+  const motionLabels = {full:'完整跟随', planar:'平面跟随', prediction:'短时预测', waiting:'等待重识别',
+    hold:'保持位置', following:'正在跟随', standby:'保持位置 · 等待移出外圈', confirming:'掌心在圈外 · 确认中',
+    planar_limit:'保持位置 · 目标已限制在 10 cm 内'};
   function palmStatus(state) {
     if (!state.hand_mode) return state.visible ? '已检测' : '未检测';
     if (state.hand_mode === 'selecting') return state.depth_status;
@@ -577,11 +878,32 @@
     if (state.phase === 'return') return '正在回零';
     if (state.phase === 'gravity') return '重力示教';
     if (state.phase === 'home') return '正在前往 HOME';
+    const countdown = state.error?.match(/[0-9.]+ 秒后自动回零/);
+    if (state.following && countdown) return countdown[0];
+    if (state.following && state.recentering) {
+      if (state.error?.includes('贴墙')) return '接近工作区边界 · 请向中心收手';
+      if (state.motion_mode === 'following') return '掌心靠近画面边缘 · 正在回中';
+    }
+    if (state.following && state.motion_mode === 'hold') {
+      const error = state.error || '';
+      if (error.includes('掌心坐标无效')) return '保持位置 · 请把手掌移回画面内';
+      if (error.includes('等待原手')) return '保持位置 · 等待原手重新出现';
+      if (error.includes('无法确认目标手')) return '保持位置 · 等待确认目标手';
+      if (error.includes('等待单手')) return '保持位置 · 定位中';
+      if (error.includes('请只显示一只手')) return '保持位置 · 等待单手';
+      if (error.includes('手掌丢失')) return '保持位置 · 手掌丢失';
+      if (error.includes('关节反馈')) return '保持位置 · 等待反馈';
+      if (error.includes('深度')) return '保持位置 · 等待深度';
+      if (state.solo_follow && state.in_deadband) return '死区内防抖';
+      if (state.hold) return '静止保持';
+    }
     if (state.following) return motionLabels[state.motion_mode] || '正在跟随';
     if (state.error?.startsWith('边界返回 HOME 已暂停')) return '边界回 HOME 已暂停';
     if (state.error?.startsWith('已返回 HOME')) return '已到 HOME，等待重新跟随';
     return '等待跟随';
   }
-  async function update(){if (mode !== 'monitor' || stateRequestPending) return; stateRequestPending = true; try{const res=await fetch('/api/state',{cache:'no-store'});if(!res.ok)throw Error('network');const s=await res.json();if(mode !== 'monitor')return;telemetryOnline=!!s.online;gravityState=s.gravity_state || '';gravityHomeReady=!!s.home_ready;const feedbackAgeMs=Number(s.feedback_age_ms)+Number(s.age_s)*1000;if(s.online && s.source==='actual' && s.feedback_age_ms!=='' && s.feedback_age_ms!=null && Number.isFinite(feedbackAgeMs) && feedbackAgeMs>=0 && feedbackAgeMs<=300 && Array.isArray(s.joints) && s.joints.length===6 && s.joints.every(Number.isFinite)){latestActualJoints=s.joints.slice();latestActualAt=Date.now()-feedbackAgeMs;}else{latestActualJoints=null;}monitorGripTarget=(s.online && Number.isFinite(s.gripper_open_fraction)) ? Math.max(0, Math.min(1, s.gripper_open_fraction)) * .0715 : null;$('gripperStatus').textContent=monitorGripTarget === null ? '暂无数据' : `目标 ${Math.round(s.gripper_open_fraction * 100)}%`;currentFollowing=!!s.following;servoFault=!!s.servo_failed;updateRobotButtons();$('dot').classList.toggle('online',s.online);$('connection').textContent=s.online?'数据更新中':'未连接';$('source').textContent=s.online?(s.source==='actual'?(s.estimated_model_joints ? `模型估算 · 数值为实际反馈（目标 ${s.feedback_rate_hz || '—'} Hz）` : '实际反馈'):s.source==='command'?'关节指令（非实测）':'等待有效关节数据'):'暂无实时数据';if(s.online && !s.model_joints && s.joints) $('source').textContent+=' · 缺少零位修正，模型未更新';$('follow').textContent=followStatus(s);$('robotSafetyStatus').textContent=(s.online&&((!s.following&&/暂停|丢失|反馈|错误|无效|异常|超时/.test(s.error||''))||/深度估算|低速恢复|深度跳变/.test(s.error||'')))?s.error:'';$('palm').textContent=s.online?palmStatus(s):'—';$('hold').textContent=s.online?(s.hold?'已保持':'未保持'):'—';if(s.online && Array.isArray(s.joints)){s.joints.forEach((v,i)=>{const deg=v*180/Math.PI;$('joint'+i).textContent=deg.toFixed(1)+'°';$('bar'+i).style.width=Math.min(100,Math.abs(deg)/180*100)+'%';});const nextModel = s.estimated_model_joints || s.model_joints;if(Array.isArray(nextModel) && nextModel.length === 6 && nextModel.every(Number.isFinite)){monitorTarget=nextModel.slice();if(!monitorJoints)monitorJoints=monitorTarget.slice();}}else if(!showHomePreview()){monitorTarget=null;}}catch(_){if(mode !== 'monitor')return;monitorTarget=null;monitorGripTarget=null;$('gripperStatus').textContent='暂无数据';telemetryOnline=false;updateRobotButtons();$('dot').classList.remove('online');$('connection').textContent='服务未连接';$('source').textContent='暂无实时数据';$('follow').textContent='等待数据';$('palm').textContent='—';$('hold').textContent='—';}finally{stateRequestPending=false;}}
+  async function update(){if (mode !== 'monitor' || stateRequestPending) return; stateRequestPending = true; try{const res=await fetch('/api/state',{cache:'no-store'});if(!res.ok)throw Error('network');const s=await res.json();if(mode !== 'monitor')return;telemetryOnline=!!s.online;updatePalmDistance(s);gravityState=s.gravity_state || '';gravityHomeReady=!!s.home_ready;const feedbackAgeMs=Number(s.feedback_age_ms)+Number(s.age_s)*1000;if(s.online && s.source==='actual' && s.feedback_age_ms!=='' && s.feedback_age_ms!=null && Number.isFinite(feedbackAgeMs) && feedbackAgeMs>=0 && feedbackAgeMs<=300 && Array.isArray(s.joints) && s.joints.length===6 && s.joints.every(Number.isFinite)){latestActualJoints=s.joints.slice();latestActualAt=Date.now()-feedbackAgeMs;}else{latestActualJoints=null;}monitorGripTarget=(s.online && Number.isFinite(s.gripper_open_fraction)) ? Math.max(0, Math.min(1, s.gripper_open_fraction)) * .0715 : null;$('gripperStatus').textContent=monitorGripTarget === null ? '暂无数据' : `目标 ${Math.round(s.gripper_open_fraction * 100)}%`;currentFollowing=!!s.following;servoFault=!!s.servo_failed;updateRobotButtons();$('dot').classList.toggle('online',s.online);$('connection').textContent=s.online?'数据更新中':'未连接';$('source').textContent=s.online?(s.source==='actual'?(s.estimated_model_joints ? `模型估算 · 数值为实际反馈（目标 ${s.feedback_rate_hz || '—'} Hz）` : '实际反馈'):s.source==='command'?'关节指令（非实测）':'等待有效关节数据'):'暂无实时数据';if(s.online && !s.model_joints && s.joints) $('source').textContent+=' · 缺少零位修正，模型未更新';$('follow').textContent=followStatus(s);$('robotSafetyStatus').textContent = s.online && s.following && s.error?.includes('秒后自动回零')
+      ? '未检测到手，按空格暂停可取消自动回零。'
+      : (s.online&&((!s.following&&/暂停|丢失|反馈|错误|无效|异常|超时/.test(s.error||''))||/深度估算|低速恢复|深度跳变|单手|电脑摄像头|画面过期|手掌移回/.test(s.error||'')))?s.error:'';$('palm').textContent=s.online?palmStatus(s):'—';$('hold').textContent=s.online?(s.hold?'已保持':'未保持'):'—';if(s.online && Array.isArray(s.joints)){s.joints.forEach((v,i)=>{const deg=v*180/Math.PI;$('joint'+i).textContent=deg.toFixed(1)+'°';$('bar'+i).style.width=Math.min(100,Math.abs(deg)/180*100)+'%';});const nextModel = s.estimated_model_joints || s.model_joints;if(Array.isArray(nextModel) && nextModel.length === 6 && nextModel.every(Number.isFinite)){monitorTarget=nextModel.slice();if(!monitorJoints)monitorJoints=monitorTarget.slice();}}else if(!showHomePreview()){monitorTarget=null;}}catch(_){if(mode !== 'monitor')return;monitorTarget=null;monitorGripTarget=null;$('gripperStatus').textContent='暂无数据';telemetryOnline=false;updatePalmDistance(null);updateRobotButtons();$('dot').classList.remove('online');$('connection').textContent='服务未连接';$('source').textContent='暂无实时数据';$('follow').textContent='等待数据';$('palm').textContent='—';$('hold').textContent='—';}finally{stateRequestPending=false;}}
   update();setInterval(update,33);
 })();

@@ -4,13 +4,8 @@
 Reads the existing controller only; never sends a movement, enable or home
 command. The controller must already hold position with gravity mode stopped.
 """
-import json
-import os
-import shutil
 import sys
-import tempfile
 import time
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tools'))
 from auto_calibrate_camera import robot_fk
 from ros_calibration_client import RosCalibrationArm
+from robot_follow.runtime.home_profiles import save_default, validate_home_pose
 
 
 def validate(samples, q_min, q_max, fk, workspace):
@@ -29,44 +25,7 @@ def validate(samples, q_min, q_max, fk, workspace):
         raise ValueError('关节反馈不足或无效')
     if np.max(np.ptp(samples, axis=0)) > np.deg2rad(0.3):
         raise ValueError('机械臂尚未稳定，不能保存 HOME')
-    q = samples[-1].copy()
-    if np.any(q < q_min) or np.any(q > q_max):
-        raise ValueError('HOME 关节角超出跟随程序的软限位，请调整姿态')
-    p = np.asarray(fk(q), dtype=float)
-    low = np.asarray(workspace['min'], dtype=float)
-    high = np.asarray(workspace['max'], dtype=float)
-    radius = float(workspace['max_radius'])
-    if p.shape != (3,) or not np.all(np.isfinite(p)) or np.any(p < low) or np.any(p > high) or np.linalg.norm(p[:2]) > radius:
-        raise ValueError('HOME 法兰位置超出跟随程序的工作范围，请调整姿态')
-    return q, p
-
-
-def save(path, q, p):
-    path = Path(path)
-    stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-    backup = path.with_name(f'{path.stem}.backup_{stamp}{path.suffix}')
-    if path.exists():
-        # Exclusive creation prevents accidental overwrite of an earlier backup.
-        with path.open('rb') as source, backup.open('xb') as dest:
-            shutil.copyfileobj(source, dest)
-            dest.flush()
-            os.fsync(dest.fileno())
-    else:
-        backup = None
-    data = {'home_joint_pos': q.tolist(), 'tcp_position': p.tolist(),
-            'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-    fd, temporary = tempfile.mkstemp(prefix='.home-', suffix='.tmp', dir=path.parent)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
-            f.write('\n')
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-    return backup
+    return validate_home_pose(samples[-1], q_min, q_max, fk, workspace)
 
 
 def main():
@@ -82,7 +41,8 @@ def main():
                         lambda value: robot_fk(arm, value)[:3, 3], workspace)
         print('HOME 关节角（度）:', np.rad2deg(q).round(2).tolist(), flush=True)
         print('法兰位置（米）:', p.round(4).tolist(), flush=True)
-        backup = save(ROOT / 'config' / 'home_pose.json', q, p)
+        from rebot_adapter import current_calibration
+        backup = save_default(ROOT / 'config' / 'home_pose.json', q, p, current_calibration())
         print('已保存 HOME:', ROOT / 'config' / 'home_pose.json', flush=True)
         if backup:
             print('原 HOME 备份:', backup, flush=True)

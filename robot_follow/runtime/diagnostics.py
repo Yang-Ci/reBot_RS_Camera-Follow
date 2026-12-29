@@ -8,6 +8,8 @@ import threading
 import time
 
 
+J5_FIELDS = ("j5_fault_code", "j5_status_code", "j5_torque_nm", "j5_mos_c")
+
 DIAG_FIELDS = [
     "host_time", "dt_s", "seq", "new_obs", "following", "visible", "frozen",
     "kf_valid", "ff_moving", "hold_latch", "slow_active", "static_hold",
@@ -27,13 +29,18 @@ DIAG_FIELDS = [
     "obs_bridged", "obs_stale", "frame_id", "hand_mode", "hand_source", "depth_source", "depth_status", "motion_mode",
     *(f"{name}_{i}" for name in ("qd_cmd_rad_s", "qd_motor_rad_s") for i in range(1, 7)),
     "identity_decision", "identity_reject_count", "identity_match_count", "identity_age_ms",
-    "palm_brake_scale", "optical_flow_speed_scale", "lateral_weight", "lateral_reversing",
+    "palm_brake_scale", "optical_flow_speed_scale", "lateral_weight", "lateral_reversing", "image_xy_active", "palm_stopped", "palm_moving_xy", "stop_score",
+    "identity_owner_similarity", "identity_return_moving", *J5_FIELDS,
+    "solo_follow", "in_deadband", "ring_chase", "ring_edge", "ring_error_xy_m", "ring_owner_matched",
+    "detected_hands", "recomputed", "ring_chase_target",
+    "trajectory_height_m", "trajectory_projection_rad_s", "wrist_orientation_error_deg",
 ]
 
 
 HAND_FRAME_FIELDS = ("detected_hands", "identity_state", "frame_id", "obs_time", "hand_mode", "hand_source", "u", "v",
                      "depth_center_m", "depth_raw_m", "depth_source", "depth_status",
-                     "following", "motion_at_capture", "motion_detail", "candidate_palms", "selected_index", "visual_track")
+                     "following", "motion_at_capture", "motion_detail", "candidate_palms", "selected_index", "visual_track",
+                     "backend", "vision_fps", "grab_ms", "detect_ms", "post_ms")
 
 
 class DiagnosticRecorder:
@@ -182,6 +189,12 @@ class ActualFeedbackSampler:
                 "actual": actual, "command": command,
                 "source": "cache" if self.cached else "direct",
             }
+            if self.cached:
+                read_j5 = getattr(self.robot, 'get_j5_diagnostics', None)
+                if callable(read_j5):
+                    values = read_j5()
+                    if isinstance(values, dict):
+                        snapshot.update({k: values[k] for k in J5_FIELDS if k in values})
             if velocity is not None:
                 snapshot["motor_velocity"] = velocity
             with self._lock:

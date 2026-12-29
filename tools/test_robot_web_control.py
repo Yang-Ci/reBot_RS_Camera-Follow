@@ -14,8 +14,11 @@ import time
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'web'))
 from robot_process import RobotProcess, speed_presets, validate_motion_settings
+sys.path.insert(0, str(ROOT / 'tests'))
+from hand_fixtures import add_calibration
 
 
 class FakeProcess:
@@ -42,6 +45,7 @@ class RobotProcessTests(unittest.TestCase):
         self.project = Path(self.tmp.name)
         (self.project / '.venv-arm/bin').mkdir(parents=True)
         (self.project / '.venv-arm/bin/python').touch()
+        add_calibration(self.project)
         self.robot = RobotProcess(self.project)
         self.other = mock.patch.object(self.robot, '_other_controller', return_value=False)
         self.other.start()
@@ -85,6 +89,15 @@ class RobotProcessTests(unittest.TestCase):
         self.assertFalse(self.robot.status()['running'])
         self.assertIsNone(self.robot.telemetry)
         self.assertFalse(self.robot.preview_path.exists())
+
+    def test_absolute_default_can_start_with_just_model_offsets(self):
+        config = self.project / 'config'
+        (config / 'joint_offset.json').write_text(json.dumps({'joint_offset_rad': [.01] * 6}))
+        pose = [.2, .45, .45, -.13, .07, -.1]
+        (config / 'home_pose.json').write_text(json.dumps({'home_joint_pos': pose}))
+        self.assertEqual(self.robot.homes.check_default(), pose)
+        self.robot.start()
+        self.assertNotIn('--home-file', self.robot.process.args)
 
     def test_stationary_joint_hold_is_validated_forwarded_and_reported(self):
         for value, flag in [(True, '--stationary-joint-hold'), (False, '--no-stationary-joint-hold')]:
@@ -137,7 +150,7 @@ class RobotProcessTests(unittest.TestCase):
 
     def test_presets_follow_camera_profile_without_changing_them(self):
         config = self.project / 'config'
-        config.mkdir()
+        config.mkdir(exist_ok=True)
         (config / 'follow.yaml').write_text('follow:\n  gain: 2.35\n  gain_x: 2.4\n  max_vel: 0.7\n')
         (config / 'follow_gemini336.yaml').write_text('follow:\n  gain: 2.1\n')
         presets = speed_presets(self.project)
@@ -201,8 +214,10 @@ class RobotProcessTests(unittest.TestCase):
             config = self.project / 'config'
             config.mkdir(exist_ok=True)
             (config / 'follow_gemini305.yaml').write_bytes((ROOT / 'config/follow_gemini305.yaml').read_bytes())
-            self.robot.start(serial='305', camera='gemini305', fps=60)
+            self.robot.start(serial='305', camera='gemini305', fps=60, stationary_joint_hold=True)
         args = self.robot.process.args
+        self.assertIn('--no-stationary-joint-hold', args)
+        self.assertFalse(self.robot.status()['stationary_joint_hold'])
         self.assertEqual(args[args.index('--fps') + 1], '60')
         self.assertEqual([args[args.index(k)+1] for k in ('--gain', '--gain-x', '--max-vel')],
                          ['2.1', '2.1', '0.4'])
@@ -210,7 +225,85 @@ class RobotProcessTests(unittest.TestCase):
         self.assertEqual(args[args.index('--camera') + 1], 'gemini305')
         self.assertEqual(self.robot.process.kwargs['env']['REBOT_CAMERA_SERIAL'], '305')
 
+    def test_webcam_selected_speed_reaches_controller(self):
+        camera = dict(model='webcam', serial='uvc-1234')
+        presets = speed_presets(self.project, 'webcam')
+        for speed, velocity in [('fine', .05), ('slow', .10), ('medium', .15), ('fast', .20), ('custom', .12)]:
+            with self.subTest(speed=speed), mock.patch.object(self.robot, 'cameras', return_value=[camera]):
+                if speed != 'custom':
+                    self.assertEqual(presets[speed]['max_vel'], velocity)
+                motion = dict(gain=1.5, gain_x=1.5, max_vel=velocity) if speed == 'custom' else None
+                self.robot.start(camera='webcam', serial=camera['serial'], speed=speed, motion=motion)
+                args = self.robot.process.args
+                self.assertEqual(float(args[args.index('--max-vel')+1]), velocity)
+                self.assertEqual(args[args.index('--detector-backend')+1], 'cpu')
+                self.assertEqual(self.robot.status()['speed_mode'], speed)
+                self.assertEqual(self.robot.status()['motion_settings']['max_vel'], velocity)
+                self.robot.process.returncode = 0
+                self.robot.status()
+                self.robot.process = None
+
+    def test_webcam_requires_device_and_valid_speed(self):
+        camera = dict(model='webcam', serial='uvc-1234')
+        with mock.patch.object(self.robot, 'cameras', return_value=[camera]):
+            with self.assertRaises(ValueError):
+                self.robot.start(speed='slow', camera='webcam')
+            with self.assertRaises(ValueError):
+                self.robot.start(speed='custom', camera='webcam', serial=camera['serial'])
+            with self.assertRaises(ValueError):
+                self.robot.start(speed='custom', camera='webcam', serial=camera['serial'],
+                                 motion=dict(gain=1.5, gain_x=1.5, max_vel=.21))
+            with self.assertRaises(ValueError):
+                self.robot.start(speed='slow', camera='webcam', serial=camera['serial'],
+                                 motion=dict(gain=1.5, gain_x=1.5, max_vel=.2))
+            with self.assertRaises(ValueError):
+                self.robot.start(speed='slow', camera='webcam', serial='uvc-other')
+            self.robot.start(camera='webcam', serial=camera['serial'])
+        self.assertEqual(self.robot.status()['speed_mode'], 'slow')
+        self.assertEqual(self.robot.status()['motion_settings']['max_vel'], .10)
+        self.assertEqual(self.robot.status()['camera_model'], 'webcam')
+        self.assertEqual(self.robot.status()['camera_serial'], camera['serial'])
+        self.assertIn('--no-stationary-joint-hold', self.robot.process.args)
+        self.assertNotIn('--no-gripper', self.robot.process.args)
+        self.assertEqual(self.robot.process.kwargs['env']['REBOT_CAMERA_SERIAL'], camera['serial'])
+        with self.assertRaises(RuntimeError):
+            self.robot.webcam_heartbeat()
+        self.robot.ready_path.write_text(str(self.robot.process.pid))
+        self.assertTrue(self.robot.webcam_heartbeat()['ok'])
+        self.assertEqual(self.robot.process.signals, [])
+        self.robot.follow(True)
+        self.robot.follow(False)
+        self.assertEqual(self.robot.process.signals, [signal.SIGUSR1, signal.SIGUSR2])
+
+    def test_d435i_speed_presets_and_distance_selection(self):
+        profile = 'config/follow_d435i.yaml'
+        (self.project / profile).write_bytes((ROOT / profile).read_bytes())
+        presets = speed_presets(self.project, 'd435i')
+        self.assertEqual([presets[key]['max_vel'] for key in ('slow', 'medium', 'fast', 'configured')],
+                         [.10, .30, .40, .70])
+        self.assertEqual(presets['configured'], {'gain': 3.5, 'gain_x': 2.5, 'max_vel': .70})
+        camera = {'serial': 'chosen', 'model': 'd435i'}
+        for value in (34, 42, 51, True, '40', 40.5):
+            with self.assertRaises(ValueError):
+                self.robot.start(camera='d435i', distance_cm=value)
+        with self.assertRaises(ValueError):
+            self.robot.start(camera='gemini336', distance_cm=40)
+        self.assertIsNone(self.robot.process)
+        with mock.patch.object(self.robot, 'cameras', return_value=[camera]):
+            for value in (None, 35, 40, 45, 50):
+                self.robot.start(serial='chosen', camera='d435i', distance_cm=value)
+                args = self.robot.process.args
+                self.assertEqual(float(args[args.index('--distance') + 1]), (value or 50) / 100.)
+                self.assertEqual(self.robot.status()['distance_cm'], value or 50)
+                self.assertEqual(self.robot.status()['speed_mode'], 'configured')
+                for option, expected in (('--gain', 3.5), ('--gain-x', 2.5), ('--max-vel', .70)):
+                    self.assertEqual(float(args[args.index(option) + 1]), expected)
+                self.robot.process.returncode = 0
+                self.assertIsNone(self.robot.status()['distance_cm'])
+                self.robot.process = None
+
     def test_cameras_use_selected_device_without_hand_eye_file(self):
+        (self.project / 'config/follow_d435i.yaml').write_bytes((ROOT / 'config/follow_d435i.yaml').read_bytes())
         for model in ('gemini2', 'd435i'):
             with self.subTest(model=model), mock.patch.object(self.robot, 'cameras', return_value=[{'serial': 'chosen', 'model': model}]):
                 with self.assertRaises(ValueError):
@@ -259,6 +352,7 @@ class HttpSecurityTests(unittest.TestCase):
     def test_home_preview_uses_offsets_and_keeps_saved_pose_separate(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
+            (project / 'assets').symlink_to(ROOT / 'assets', target_is_directory=True)
             (project / 'config').mkdir()
             (project / 'config/joint_offset.json').write_text(json.dumps({'joint_offset_rad': [0.1]*6}))
             (project / 'config/home_pose.json').write_text(json.dumps({'home_joint_pos': [0.2]*6}))
@@ -269,6 +363,11 @@ class HttpSecurityTests(unittest.TestCase):
                 self.assertAlmostEqual(result['default']['model_joints'][0], .3)
                 self.assertAlmostEqual(result['profiles'][0]['model_joints'][0], .1)
                 self.assertEqual(result['profiles'][0]['degrees'], [0.]*6)
+                self.assertEqual(result['default']['error'], '')
+                self.assertEqual(result['zero']['error'], '')
+                self.assertEqual(result['zero']['j6_limit_source'], 'urdf')
+                self.assertNotIn('zero_changed_at', result['zero'])
+                self.assertEqual(result['zero']['model_joints'], [.1]*6)
 
     def test_origin_and_content_type_guard(self):
         with mock.patch.object(self.web.controller, 'start', return_value={'ok': True}) as start:
@@ -288,6 +387,12 @@ class HttpSecurityTests(unittest.TestCase):
             body = b'{"confirm_home":true,"compliant_follow":false}'
             self.assertEqual(self.request('http://127.0.0.1:8765', body=body)[0], 200)
             start.assert_called_once_with()
+
+    def test_selected_d435i_distance_reaches_controller(self):
+        with mock.patch.object(self.web.controller, 'start', return_value={'ok': True}) as start:
+            body = b'{"confirm_home":true,"camera":"d435i","distance_cm":45}'
+            self.assertEqual(self.request('http://127.0.0.1:8765', body=body)[0], 200)
+            start.assert_called_once_with(camera='d435i', distance_cm=45)
 
     def test_motion_validation_before_start(self):
         with mock.patch.object(self.web.controller, 'start', return_value={'ok': True}) as start:

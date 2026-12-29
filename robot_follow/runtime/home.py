@@ -7,6 +7,7 @@ import numpy as np
 
 from robot_follow.control.feedback import near_limit_j2_floor, verify_home_joint_position
 from robot_follow.hardware.interfaces import RobotControl
+from robot_follow.control.j5 import check_j5_home, J5Fault
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,14 @@ def initialize_home(robot: RobotControl, home: np.ndarray, options: HomeOptions,
     """Verify feedback, move to HOME and establish the fixed orientation."""
     current = robot.get_current_pos()
     command = robot.get_command_pos()
+    read_j5 = getattr(robot, 'get_j5_diagnostics', None)
+    def check_motor():
+        info = read_j5() if callable(read_j5) else None
+        if isinstance(info, dict) and info:
+            print(f'[HOME] J5 电机反馈 {info}', flush=True)
+            if info.get('j5_fault_code'):
+                raise J5Fault(f"J5 故障码 {info['j5_fault_code']}，拒绝 HOME 或跟随")
+    check_motor()
     if np.max(np.abs(current - command)) > np.deg2rad(0.5):
         raise RuntimeError('HOME 预检时，机械臂实际位置与命令不一致')
     near_limit = validate_recovery(current, home, robot.q_min, robot.q_max,
@@ -59,7 +68,7 @@ def initialize_home(robot: RobotControl, home: np.ndarray, options: HomeOptions,
                          synchronized_home=True, cancel_requested=cancel_requested,
                          allow_limit_recovery=near_limit,
                          actual_tolerance_deg=tolerance if near_limit else None,
-                         require_exact_target=near_limit,
+                         require_exact_target=True,
                          raise_on_timeout=True, report_progress=True,
                          actual_target_rad=home)
     time.sleep(0.5)
@@ -68,6 +77,8 @@ def initialize_home(robot: RobotControl, home: np.ndarray, options: HomeOptions,
     if near_limit and actual_home[1] < near_limit_j2_floor(home[1], robot.q_min[1]):
         raise RuntimeError('HOME 实际 J2 低于模型安全下界')
     print(f'[HOME] 指令轨迹完成，实际关节误差（度）: {np.round(error, 2).tolist()}')
+    check_motor()
+    check_j5_home(actual_home, home)
     if not near_limit and np.any(np.abs(error) > tolerance):
         print('[HOME] 实测偏差超过记录阈值的关节: '
               + ', '.join(f'J{i + 1}' for i in np.flatnonzero(np.abs(error) > tolerance)))

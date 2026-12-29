@@ -3,6 +3,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from robot_follow.configuration.webcam import (WEBCAM_DEFAULT_SPEED, WEBCAM_GAIN,
+                                               WEBCAM_MAX_VELOCITY, WEBCAM_SPEEDS)
+
 
 @dataclass(frozen=True)
 class MotionOptions:
@@ -20,6 +23,10 @@ def resolve_motion_options(args, follow: dict) -> MotionOptions:
     max_velocity = float(follow['max_vel'])
     if args.camera == 'gemini305':
         fps = 60
+    elif args.camera == 'webcam':
+        fps = 30
+        gains[:] = WEBCAM_GAIN
+        max_velocity = WEBCAM_SPEEDS[WEBCAM_DEFAULT_SPEED]
     elif args.camera == 'd435i':
         fps = 30
     else:
@@ -43,7 +50,11 @@ def resolve_motion_options(args, follow: dict) -> MotionOptions:
         raise ValueError('max_vel 须在 (0, 0.70]m/s')
     if fps not in (30, 60):
         raise ValueError('跟随模式仅允许 --fps 30 或 60')
+    if args.camera == 'webcam' and (fps != 30 or max_velocity > WEBCAM_MAX_VELOCITY
+                                    or np.max(gains) > WEBCAM_GAIN):
+        raise ValueError(f'电脑摄像头要求 30 FPS、增益不超过 {WEBCAM_GAIN}、'
+                         f'末端速度不超过 {WEBCAM_MAX_VELOCITY:.2f} m/s')
     exposure = (float(args.color_exposure) if args.color_exposure is not None
-                else 0.0 if args.camera in ('d435i', 'gemini305', 'gemini336')
+                else 0.0 if args.camera in ('d435i', 'gemini305', 'gemini336', 'webcam')
                 else float(follow.get('color_exposure_ms', 0.0)))
     return MotionOptions(depth, tuple(float(value) for value in gains), max_velocity, fps, exposure)

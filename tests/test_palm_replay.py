@@ -31,7 +31,7 @@ def replay(rows, *, distractor=None):
             if distractor == 'texture':
                 palm.texture = np.array([1., 0.] if frame < 1658 else [0., 1.])
             palms.append(palm)
-        identity.recovery_palm = guard.palm if guard.blocked else None
+        identity.recovery_palm = guard.recovery_palm
         identity.recovery_rival = guard.rival_track
         index = identity.select(palms, int(row['detected']), now)
         if row['following'] != '1':
@@ -64,35 +64,35 @@ def replay(rows, *, distractor=None):
 
 
 class ArchivedPalmTests(unittest.TestCase):
-    def test_011807_close_hands_hold_until_third_owner_sample(self):
+    def test_011807_only_the_overlapping_frame_holds(self):
         accepted, holds, releases = replay(recording('011807-crossing'))
-        self.assertIn(199, accepted)
-        self.assertEqual(holds, set(range(200, 204)))
-        self.assertEqual(releases, [204])
-        self.assertTrue(set(range(204, 211)) <= accepted)
+        # 200 is a single right hand, 201 overlaps, 202 is a single left hand.
+        self.assertEqual(holds, {201})
+        self.assertEqual(releases, [200, 202])
+        self.assertEqual(accepted, set(range(181, 211)) - holds)
 
-    def test_044311_hold_and_controlled_return(self):
+    def test_044311_first_valid_single_after_a_pair_and_after_a_substitution(self):
         rows = recording('044311')
         accepted, holds, _ = replay(rows)
-        self.assertIn(661, holds)
-        self.assertFalse(any(i >= 661 for i in accepted))
+        self.assertTrue(set(range(598, 656)) <= holds)
+        self.assertTrue(set(range(656, 687)) <= accepted)
+        self.assertTrue(set(range(689, 703)) <= holds)
+        self.assertIn(703, accepted)
         before = [r for r in rows if int(r['frame']) <= 995]
         owner = [r for r in rows if 60 <= int(r['frame']) <= 65]
         for i, row in enumerate(owner, 1):
             before.append(dict(row, frame=str(995 + i),
                                time_s=float(before[-1]['time_s']) + .045))
         accepted, _, releases = replay(before)
-        self.assertEqual(releases[-1], 998)
-        self.assertEqual({i for i in accepted if i > 995}, set(range(998, 1002)))
+        self.assertEqual(releases[-1], 996)
+        self.assertEqual({i for i in accepted if i > 995}, set(range(996, 1002)))
 
     def test_044848_displaced_return_and_substitutions(self):
         rows = recording('044848')
         accepted, holds, releases = replay(rows)
-        self.assertEqual(releases, [1676, 1710])
-        self.assertEqual(holds, set(range(1665, 1676)))
-        self.assertIn(1820, accepted)
+        self.assertEqual(releases, [1674, 1708])
+        self.assertEqual(holds, set(range(1665, 1674)))
+        self.assertTrue({1674, 1708, 1820} <= accepted)
         for substitute in ('opposite', 'texture'):
             with self.subTest(substitute=substitute):
-                accepted, holds, releases = replay(rows, distractor=substitute)
-                self.assertFalse(any(i >= 1658 for i in accepted))
-                self.assertTrue({1679, 1820} <= holds)
+                self.assertEqual(replay(rows, distractor=substitute), (accepted, holds, releases))

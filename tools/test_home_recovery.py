@@ -66,10 +66,10 @@ class HomeRecoveryTests(unittest.TestCase):
         arm._last_cmd_time = 10.0
         arm.recovery_max_speed = np.deg2rad(2.)
         arm.io = SimpleNamespace(send_joint_positions_deg=mock.Mock(), gripper_deg=0.)
-        with mock.patch('rebot_adapter.time.time', return_value=10.01):
+        with mock.patch('rebot_adapter.time.monotonic', return_value=10.01):
             arm.joint_vel_cmd(np.array([0.,-1.,0.,0.,0.,0.]))
         self.assertAlmostEqual(arm._q_target[1], self.home[1])
-        with mock.patch('rebot_adapter.time.time', return_value=10.02):
+        with mock.patch('rebot_adapter.time.monotonic', return_value=10.02):
             arm.joint_vel_cmd(np.array([0.,1.,0.,0.,0.,0.]))
         step = arm._q_target[1] - self.home[1]
         self.assertGreater(step, 0.)
@@ -149,7 +149,7 @@ class HomeRecoveryTests(unittest.TestCase):
         arm.set_joint_speed_cap(4.0)
         self.assertEqual(arm.io.arm.set_max_speeds.call_args.args[0][:6], [4.] * 6)
         before = arm._q_target.copy()
-        with mock.patch('rebot_adapter.time.time', return_value=10.01):
+        with mock.patch('rebot_adapter.time.monotonic', return_value=10.01):
             arm.joint_vel_cmd(np.ones(6))
         self.assertTrue(np.all(arm._q_target-before <= np.deg2rad(4.) * .01 + 1e-9))
         with self.assertRaises(ValueError):

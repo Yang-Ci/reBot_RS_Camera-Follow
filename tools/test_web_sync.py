@@ -40,6 +40,16 @@ class TelemetryTests(unittest.TestCase):
             writer.writeheader()
             writer.writerow(row)
 
+    def test_single_hand_deadband_is_distinct_from_a_joint_hold(self):
+        self.write(following='1', motion_mode='hold', solo_follow='1', in_deadband='1')
+        state = server.latest_state()
+        self.assertTrue(state['solo_follow'] and state['in_deadband'])
+        self.assertFalse(state['hold'])
+        self.write(following='1', motion_mode='hold', hold_latch='1')
+        state = server.latest_state()
+        self.assertTrue(state['hold'])
+        self.assertFalse(state['solo_follow'] or state['in_deadband'])
+
     def test_feedback_priority_and_command_fallback(self):
         self.write(fb_valid='1', q_cmd_valid='1')
         state = server.latest_state()

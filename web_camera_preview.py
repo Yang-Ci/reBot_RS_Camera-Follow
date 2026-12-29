@@ -37,7 +37,9 @@ def compose_depth_preview(color, depth, depth_scale):
 
 
 class CameraPreviewWriter:
-    def __init__(self, path, fps=10, *, stabilize=False):
+    def __init__(self, path, fps=10, *, stabilize=False, rgb_only=False, ring_guide=None):
+        self.ring_guide = ring_guide
+        self.rgb_only = rgb_only
         self.stabilizer = PreviewStabilizer() if stabilize else None
         self.path = path
         self.period = 1.0 / fps
@@ -50,7 +52,7 @@ class CameraPreviewWriter:
         self.thread = threading.Thread(target=self._run, name='camera-preview', daemon=True)
         self.thread.start()
 
-    def submit(self, frame, depth=None, depth_scale=None):
+    def submit(self, frame, depth=None, depth_scale=None, *, guide_center=None, palm_pixel=None):
         now = time.monotonic()
         if self.capture_started is None:
             self.capture_started = now
@@ -66,7 +68,7 @@ class CameraPreviewWriter:
         try:
             self.frames.put_nowait((frame.copy(),
                                     None if depth is None else depth.copy(),
-                                    depth_scale, self.capture_fps, now))
+                                    depth_scale, self.capture_fps, now, guide_center, palm_pixel))
         except queue.Full:
             pass
 
@@ -74,16 +76,21 @@ class CameraPreviewWriter:
         temporary = self.path + '.tmp'
         while not self.stop_event.is_set():
             try:
-                frame, depth, depth_scale, capture_fps, stamp = self.frames.get(timeout=.2)
+                frame, depth, depth_scale, capture_fps, stamp, center, palm = self.frames.get(timeout=.2)
             except queue.Empty:
                 continue
             try:
                 if self.stabilizer is not None:
                     self.stabilizer.update(frame, stamp)
+                # Stabilize the guide with the same transformation as the palm,
+                # without including either overlay in background motion estimation.
+                if self.ring_guide is not None:
+                    self.ring_guide.draw(frame, center=center, palm=palm)
+                if self.stabilizer is not None:
                     frame = self.stabilizer.render(frame)
                     if depth is not None and depth.ndim == 2 and depth.size:
                         depth = self.stabilizer.render(depth, depth=True)
-                preview = compose_depth_preview(frame, depth, depth_scale)
+                preview = frame if self.rgb_only else compose_depth_preview(frame, depth, depth_scale)
                 ok, encoded = cv2.imencode('.jpg', preview, [cv2.IMWRITE_JPEG_QUALITY, 75])
                 if ok and not self.stop_event.is_set():
                     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

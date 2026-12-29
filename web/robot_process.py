@@ -12,6 +12,14 @@ from pathlib import Path
 
 from live_telemetry import LiveTelemetryReceiver
 from home_manager import HomeManager
+from return_events import ReturnEvents
+from robot_follow.configuration.webcam import (WEBCAM_DEFAULT_SPEED, WEBCAM_GAIN,
+                                               WEBCAM_MAX_VELOCITY, WEBCAM_SPEEDS)
+
+
+_DEFAULT_SPEED = object()
+D435I_DISTANCES_CM = (35, 40, 45, 50)
+D435I_DEFAULT_CM = 50
 
 
 def validate_motion_settings(settings):
@@ -32,9 +40,13 @@ def validate_motion_settings(settings):
 
 def speed_presets(project, camera='gemini336'):
     """Read the same base and camera profiles used by the controller."""
+    if camera == 'webcam':
+        return {name: {'gain': WEBCAM_GAIN, 'gain_x': WEBCAM_GAIN, 'max_vel': velocity}
+                for name, velocity in WEBCAM_SPEEDS.items()}
     import yaml
     follow = {'gain': 2.5, 'gain_x': 1.8, 'max_vel': 0.30}
-    profile = 'follow_gemini305.yaml' if camera == 'gemini305' else 'follow_gemini336.yaml'
+    profile = {'gemini305': 'follow_gemini305.yaml', 'd435i': 'follow_d435i.yaml'}.get(
+        camera, 'follow_gemini336.yaml')
     for name in ('follow.yaml', profile):
         path = Path(project) / 'config' / name
         if not path.exists() and name == 'follow.yaml':
@@ -45,9 +57,15 @@ def speed_presets(project, camera='gemini336'):
             raise ValueError(f'{name} 跟随配置无效')
         follow.update(data.get('follow', {}))
     configured = validate_motion_settings({key: follow[key] for key in ('gain', 'gain_x', 'max_vel')})
-    return {'slow': {'gain': 1.5, 'gain_x': 1.5, 'max_vel': 0.10},
-            'medium': configured if camera == 'gemini305' else {'gain': 1.9, 'gain_x': 1.9, 'max_vel': 0.25},
-            'configured': configured}
+    medium = {'gain': 1.9, 'gain_x': 1.9, 'max_vel': 0.25}
+    if camera == 'gemini305':
+        medium = configured
+    elif camera == 'd435i':
+        medium = {'gain': 2.3, 'gain_x': 2.3, 'max_vel': 0.30}
+    presets = {'slow': {'gain': 1.5, 'gain_x': 1.5, 'max_vel': 0.10}, 'medium': medium}
+    if camera == 'd435i':
+        presets['fast'] = {'gain': 2.5, 'gain_x': 2.5, 'max_vel': 0.40}
+    return {**presets, 'configured': configured}
 
 
 class RobotProcess:
@@ -65,14 +83,19 @@ class RobotProcess:
         self.lock_file = None
         self.preview_process = None
         self.preview_serial = None
+        self.camera_model = None
         self.camera_lock = None
         self.telemetry = None
         self.motion_settings = None
         self.speed_mode = None
         self.camera_fps = None
+        self.distance_cm = None
         self.stationary_joint_hold = None
         self.process_mode = None
         self.home_save = None
+        self.gravity_save_lock = threading.Lock()
+        self.gravity_calibration = None
+        self.events = ReturnEvents()
 
     def cameras(self):
         python = self.project / '.venv-arm/bin/python'
@@ -131,6 +154,7 @@ class RobotProcess:
             self._stop_preview()
             self._camera_lock()
             self.preview_serial = serial
+            self.camera_model = model
             self.preview_path = self.project / 'logs' / f'.web_preview_{secrets.token_hex(12)}.jpg'
             try:
                 self.preview_process = subprocess.Popen(
@@ -171,8 +195,18 @@ class RobotProcess:
             self.lock_file = None
         return running
 
-    def _ready(self):
-        if not self._running() or self.stopping or not self.ready_path:
+    def _read_events(self, running):
+        thermal = self.events.read(self.log_path, running)
+        if running and (self.events.thermal_stop or self.events.zero):
+            # A controller-initiated stop can precede removal of the PID marker.
+            self.stopping = True
+        return thermal
+
+    def _ready(self, *, running=None):
+        if running is None:
+            running = self._running()
+            self._read_events(running)
+        if not running or self.stopping or not self.ready_path:
             return False
         try:
             return int(self.ready_path.read_text().strip()) == self.process.pid
@@ -206,45 +240,83 @@ class RobotProcess:
                     pass
             preview_running = self.preview_process is not None and self.preview_process.poll() is None
             preview_failed = self.preview_process is not None and not preview_running
-            return {'running': running, 'ready': self._ready(), 'stopping': self.stopping and running,
+            thermal = self._read_events(running)
+            return {'thermal': thermal, 'zero': self.events.zero, 'running': running,
+                    'ready': self._ready(running=running), 'stopping': self.stopping and running,
                     'process_mode': self.process_mode if running else None, 'gravity_fault': gravity_fault,
                     'home_save': dict(self.home_save) if self.home_save else None,
                     'motion_settings': self.motion_settings if running else None,
                     'speed_mode': self.speed_mode if running else None,
                     'camera_fps': self.camera_fps if running else None,
+                    'distance_cm': self.distance_cm if running else None,
+                    'camera_model': self.camera_model if running or preview_running else None,
+                    'camera_serial': self.preview_serial if running or preview_running else None,
                     'stationary_joint_hold': self.stationary_joint_hold if running else None,
                     'preview_running': preview_running, 'preview_failed': preview_failed,
                     'exit_code': None if self.process is None else self.process.poll(),
                     'started_at': self.started_at, 'ended_at': self.ended_at, 'log': self.log_path.name if self.log_path else None}
 
-    def start(self, speed='medium', gripper=True, serial=None, motion=None, camera='gemini336', fps=None, stationary_joint_hold=None, home_profile=None):
+    def start(self, speed=_DEFAULT_SPEED, gripper=True, serial=None, motion=None, camera='gemini336', fps=None,
+              stationary_joint_hold=None, home_profile=None, distance_cm=None):
         if home_profile is not None and not isinstance(home_profile, str):
             raise ValueError('HOME 选择无效')
-        if speed not in ('slow', 'medium', 'configured') or type(gripper) is not bool:
-            raise ValueError('无效的速度或夹爪选项')
-        if camera not in ('gemini2', 'gemini305', 'gemini336', 'd435i'):
+        if camera not in ('gemini2', 'gemini305', 'gemini336', 'd435i', 'webcam'):
             raise ValueError('不支持的相机型号')
+        if speed is _DEFAULT_SPEED:
+            speed = {'webcam': WEBCAM_DEFAULT_SPEED, 'd435i': 'configured'}.get(camera, 'medium')
+        choices = (*WEBCAM_SPEEDS, 'custom') if camera == 'webcam' else ('slow', 'medium', 'configured')
+        if camera == 'd435i':
+            choices = (*choices, 'fast')
+        if speed not in choices or type(gripper) is not bool:
+            raise ValueError('无效的速度或夹爪选项')
+        if camera == 'd435i':
+            if distance_cm is None:
+                distance_cm = D435I_DEFAULT_CM
+            if type(distance_cm) is not int or distance_cm not in D435I_DISTANCES_CM:
+                raise ValueError('D435i 跟随距离请选择 35、40、45 或 50 cm')
+        elif distance_cm is not None:
+            raise ValueError('当前相机不支持网页距离选择')
         if stationary_joint_hold is not None and type(stationary_joint_hold) is not bool:
             raise ValueError('静止关节保持选项无效')
-        if camera == 'gemini305' and fps is None:
-            fps = 60
+        if camera == 'gemini305':
+            # Older clients may still submit the removed checkbox.
+            stationary_joint_hold = False
+            if fps is None:
+                fps = 60
         if fps is not None and (camera != 'gemini305' or type(fps) is not int or fps not in (30, 60)):
             raise ValueError('Gemini 305 帧率仅支持 30 或 60 FPS')
-        if serial is not None or camera != 'gemini336':
-            available = self.cameras()
-            matched = next((item for item in available if item.get('serial') == serial), None)
-            if not matched or (matched.get('model') or ('gemini305' if 'gemini 305' in matched.get('name', '').lower() else 'gemini336')) != camera:
-                raise ValueError('所选设备与相机型号不一致或已离线，请刷新相机列表')
         if motion is not None:
             motion = validate_motion_settings(motion)
-        elif camera == 'gemini305':
-            motion = speed_presets(self.project, camera)[speed]
+        if camera == 'webcam':
+            if not isinstance(serial, str) or not serial.startswith('uvc-'):
+                raise ValueError('请选择在线的电脑摄像头')
+            if speed == 'custom':
+                if motion is None or not .01 <= motion['max_vel'] <= WEBCAM_MAX_VELOCITY:
+                    raise ValueError(f'请将电脑摄像头速度设在 0.01 至 {WEBCAM_MAX_VELOCITY:.2f} m/s 之间')
+            else:
+                preset = speed_presets(self.project, camera)[speed]
+                if motion is not None and motion['max_vel'] != preset['max_vel']:
+                    raise ValueError('电脑摄像头速度与所选档位不一致，请重新选择或使用自定义速度')
+                if motion is None:
+                    motion = preset
+            if max(motion['gain'], motion['gain_x']) > WEBCAM_GAIN:
+                raise ValueError(f'电脑摄像头跟随增益上限为 {WEBCAM_GAIN}')
+            stationary_joint_hold = False
         with self.lock:
             if self.home_save and self.home_save['state'] == 'returning':
                 raise RuntimeError('HOME 保存和回零尚未完成')
             if self._running():
                 raise RuntimeError('网页已启动真机程序')
             home_file = self.homes.checked_path(home_profile) if home_profile else None
+            if not home_profile:
+                self.homes.check_default()
+            if serial is not None or camera != 'gemini336':
+                available = self.cameras()
+                matched = next((item for item in available if item.get('serial') == serial), None)
+                if not matched or (matched.get('model') or ('gemini305' if 'gemini 305' in matched.get('name', '').lower() else 'gemini336')) != camera:
+                    raise ValueError('所选设备与相机型号不一致或已离线，请刷新相机列表')
+            if motion is None and camera in ('gemini305', 'd435i'):
+                motion = speed_presets(self.project, camera)[speed]
             python = self.project / '.venv-arm/bin/python'
             if not python.is_file():
                 raise RuntimeError('未找到 .venv-arm/bin/python，请先配置机械臂环境')
@@ -277,10 +349,14 @@ class RobotProcess:
             args = [str(python), '-u', str(self.project / 'palm_follow_grasp.py'),
                     '--camera', camera, '--headless', '--web-control',
                     '--home-j34-tolerance', '3.5']
+            if camera in ('webcam', 'd435i'):
+                args += ['--detector-backend', 'cpu']
             if home_file is not None:
                 args += ['--home-file', str(home_file)]
             if fps is not None:
                 args += ['--fps', str(fps)]
+            if distance_cm is not None:
+                args += ['--distance', str(distance_cm / 100.)]
             if stationary_joint_hold is not None:
                 args.append('--stationary-joint-hold' if stationary_joint_hold else '--no-stationary-joint-hold')
             if not gripper:
@@ -310,11 +386,13 @@ class RobotProcess:
                                                     stdin=subprocess.DEVNULL, stdout=output,
                                                     stderr=subprocess.STDOUT, start_new_session=True)
                     self.process_mode = 'follow'
+                    self.camera_model = camera
                     self.motion_settings = motion
                     self.speed_mode = speed
                     self.camera_fps = fps
+                    self.distance_cm = distance_cm
                     self.stationary_joint_hold = (stationary_joint_hold if stationary_joint_hold is not None
-                                                  else camera in ('gemini305', 'gemini336'))
+                                                  else camera == 'gemini336')
             except BaseException:
                 if self.telemetry is not None:
                     self.telemetry.close()
@@ -325,6 +403,7 @@ class RobotProcess:
                 self._unlock_camera()
                 raise
             self.stopping = False
+            self.home_save = None
             return {'ok': True, 'message': '正在移动到 HOME；到位后等待按 R 或张开手掌 2 秒'}
 
     def start_gravity(self):
@@ -336,6 +415,7 @@ class RobotProcess:
             python = self.project / '.venv-arm/bin/python'
             if not python.is_file():
                 raise RuntimeError('未找到 .venv-arm/bin/python，请先配置机械臂环境')
+            self.gravity_calibration = self.homes.calibration_id()
             self._stop_preview()
             logs = self.project / 'logs'
             logs.mkdir(exist_ok=True)
@@ -359,6 +439,7 @@ class RobotProcess:
             env.pop('REBOT_TELEMETRY_PORT', None); env.pop('REBOT_TELEMETRY_TOKEN', None)
             env['REBOT_WEB_READY_PATH'] = str(self.ready_path)
             env['REBOT_CONTROL_LOCK_FD'] = str(self.lock_file.fileno())
+            env['REBOT_HOME_CALIBRATION_ID'] = self.gravity_calibration
             if self.telemetry is not None:
                 env['REBOT_TELEMETRY_PORT'] = str(self.telemetry.port)
                 env['REBOT_TELEMETRY_TOKEN'] = self.telemetry.token
@@ -371,7 +452,10 @@ class RobotProcess:
                         stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
                         pass_fds=(self.lock_file.fileno(),))
                 self.process_mode = 'gravity'
+                self.home_save = None
                 self.motion_settings = self.speed_mode = self.camera_fps = self.stationary_joint_hold = None
+                self.distance_cm = None
+                self.camera_model = self.preview_serial = None
                 self.stopping = False
             except BaseException:
                 if self.telemetry is not None:
@@ -381,28 +465,42 @@ class RobotProcess:
                 raise
             return {'ok': True, 'message': '正在启动重力示教；就绪后可轻推并填入实际角度'}
 
-    def save_home(self, name, degrees):
+    def save_home(self, name, degrees, calibration_id=None):
         with self.lock:
-            if self._running():
+            if self._running() or (self.home_save and self.home_save['state'] == 'returning'):
                 raise RuntimeError('请先退出真机程序，再保存 HOME')
-            return self.homes.validate(name, degrees, save=True)
+            active_model = self.homes.calibration_id()
+            if calibration_id is not None and calibration_id != active_model:
+                raise ValueError('请刷新网页，重新核实 HOME 绝对角度')
+            return self.homes.validate(name, degrees, save=True, calibration_id=active_model)
 
-    def _stable_gravity_pose(self):
+    def _stable_gravity_pose(self, *, after=None):
+        """Called under self.lock. Ignore queued pre-validation frames on recheck."""
         if self.process_mode != 'gravity' or not self._ready() or self.telemetry is None:
             raise RuntimeError('重力示教尚未就绪或正在退出')
         sample = self.telemetry.latest()
         if sample is None:
+            if after is not None:
+                return None
             raise RuntimeError('没有新鲜的实际关节反馈')
         row, age = sample
+        if row.get('phase') != 'gravity' or row.get('servo_failed') == '1' or row.get('fb_valid') != '1':
+            raise RuntimeError('示教实际反馈无效，未保存或请求回零')
         try:
-            feedback_age = float(row['fb_age_ms']) / 1000. + age
+            delay = float(row['fb_age_ms']) / 1000.
             q = [float(row[f'q_act_{i}']) for i in range(1, 7)]
+            if after is not None:
+                measured = float(row['host_time']) - delay
+                if not math.isfinite(measured) or measured > time.monotonic():
+                    raise ValueError
+                if measured <= after:
+                    return None
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError('实际关节反馈无效') from exc
-        if (row.get('phase') != 'gravity' or row.get('home_ready') != '1'
-                or row.get('fb_valid') != '1' or not math.isfinite(feedback_age)
-                or not 0 <= feedback_age <= .3 or not all(math.isfinite(x) for x in q)):
-            raise RuntimeError('请保持机械臂静止，等待新鲜的实际反馈')
+        if not (0 <= delay <= .3 and 0 <= age <= .3 - delay and all(math.isfinite(x) for x in q)):
+            raise RuntimeError('没有新鲜的实际反馈，未保存或请求回零')
+        if row.get('home_ready') != '1' or row.get('gravity_state') != 'LOCKED':
+            raise RuntimeError('姿态尚未锁定，请保持静止并等待新鲜的实际反馈')
         return [math.degrees(x) for x in q]
 
     def save_gravity_home(self, name, replace=False):
@@ -410,30 +508,47 @@ class RobotProcess:
                 or any(ord(char) < 32 for char in name) or type(replace) is not bool):
             raise ValueError('请输入有效的 HOME 名称')
         name = name.strip()
-        with self.lock:
-            if self.home_save and self.home_save['state'] == 'returning':
-                raise RuntimeError('HOME 保存和回零正在进行')
-            if not replace and any(item['name'] == name for item in self.homes.list()):
-                raise ValueError('同名 HOME 已存在，请确认替换')
-            degrees = self._stable_gravity_pose()
-            self.homes.validate(name, degrees, save=False)
-            current = self._stable_gravity_pose()
-            if max(abs(a-b) for a, b in zip(current, degrees)) > .3:
-                raise RuntimeError('机械臂姿态已变化，请保持静止后重试')
-            process = self.process
-            self.stopping = True
-            if self.ready_path:
-                try: self.ready_path.unlink()
-                except FileNotFoundError: pass
-            try:
-                process.send_signal(signal.SIGINT)
-            except OSError:
-                self.stopping = False
-                raise
-            self.home_save = {'state': 'returning', 'name': name}
-            threading.Thread(target=self._finish_gravity_home,
-                             args=(process, name, degrees), daemon=True).start()
-            return {'ok': True, 'message': '已记录姿态，正在回零；完成后自动保存 HOME'}
+        if not self.gravity_save_lock.acquire(blocking=False):
+            raise RuntimeError('正在校验示教姿态，请勿重复保存')
+        try:
+            with self.lock:
+                if self.home_save and self.home_save['state'] == 'returning':
+                    raise RuntimeError('HOME 保存和回零正在进行')
+                if not replace and any(item['name'] == name for item in self.homes.list()):
+                    raise ValueError('同名 HOME 已存在，请确认替换')
+                degrees = self._stable_gravity_pose()
+                process = self.process
+
+            # Model validation starts a subprocess. Keep telemetry and manual
+            # shutdown responsive while it runs, including on slow machines.
+            self.homes.validate(name, degrees, save=False, calibration_id=self.gravity_calibration)
+            checked_at = time.monotonic()
+            deadline = checked_at + .3
+            while True:
+                with self.lock:
+                    if self.process is not process or self.stopping:
+                        raise RuntimeError('示教已退出或切换，本次姿态未保存')
+                    current = self._stable_gravity_pose(after=checked_at)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError('校验后 300 ms 内未收到新的六轴实测反馈，未请求回零')
+                    if current is not None:
+                        if max(abs(a-b) for a, b in zip(current, degrees)) > .3:
+                            raise RuntimeError('机械臂姿态已变化，请保持静止后重试')
+                        if self.homes.calibration_id() != self.gravity_calibration:
+                            raise RuntimeError('示教期间关节模型或限位已变化，姿态未保存')
+                        return self._return_and_save(process, name, degrees)
+                time.sleep(min(.01, remaining))
+        finally:
+            self.gravity_save_lock.release()
+
+    def _return_and_save(self, process, name, degrees):
+        """Called under self.lock immediately after confirming the same live session."""
+        self._request_shutdown()
+        self.home_save = {'state': 'returning', 'name': name}
+        threading.Thread(target=self._finish_gravity_home,
+                         args=(process, name, degrees), daemon=True).start()
+        return {'ok': True, 'message': '已记录姿态，确认回零且失能指令成功后自动保存 HOME'}
 
     def _finish_gravity_home(self, process, name, degrees):
         while process.poll() is None:
@@ -446,17 +561,15 @@ class RobotProcess:
                     if marker == f'stop_failed={process.pid}':
                         self.home_save = {'state': 'failed', 'error': '回零交接失败，姿态未保存；请扶持机械臂并检查急停和反馈'}
                         return
-        try:
-            log = self.log_path.read_text(encoding='utf-8', errors='replace') if self.log_path else ''
-        except OSError:
-            log = ''
-        return_sent = ('Zero sent and hold complete' in log
-                       and '[Return-to-zero error / 回零错误]' not in log)
-        if process.returncode != 0 or not return_sent:
-            result = {'state': 'failed', 'error': '未确认回零指令完成，姿态未保存；请检查机械臂和程序信息'}
+        events = ReturnEvents()
+        events.read(self.log_path, running=False)
+        if process.returncode != 0 or not events.normal_return_complete:
+            result = {'state': 'failed', 'error': '未确认回零或失能指令未成功，姿态未保存，请检查设备和程序信息'}
         else:
             try:
-                saved = self.homes.validate(name, degrees, save=True)
+                if self.homes.calibration_id() != self.gravity_calibration:
+                    raise ValueError('示教期间关节模型或限位已变化')
+                saved = self.homes.validate(name, degrees, save=True, calibration_id=self.gravity_calibration)
                 result = {'state': 'saved', **saved}
             except Exception as exc:
                 result = {'state': 'failed', 'error': f'已回零，但 HOME 保存失败：{exc}'}
@@ -496,6 +609,13 @@ class RobotProcess:
                 except OSError:
                     return None, None
 
+    def webcam_heartbeat(self):
+        with self.lock:
+            if self.camera_model != 'webcam' or not self._ready():
+                raise RuntimeError('电脑摄像头跟随未就绪')
+            os.utime(self.ready_path)
+            return {'ok': True}
+
     def follow(self, enabled):
         if type(enabled) is not bool:
             raise ValueError('无效跟随状态')
@@ -504,19 +624,22 @@ class RobotProcess:
                 raise RuntimeError('重力示教期间不能启动手掌跟随')
             if not self._ready():
                 raise RuntimeError('真机程序尚未就绪或正在退出')
+            if enabled and self.camera_model == 'webcam':
+                os.utime(self.ready_path)
             self.process.send_signal(signal.SIGUSR1 if enabled else signal.SIGUSR2)
             return {'ok': True, 'message': '已请求开始跟随' if enabled else '已请求暂停跟随'}
+
+    def _request_shutdown(self):
+        if self.stopping:
+            return
+        if self.process_mode == 'gravity' and self.ready_path:
+            self.ready_path.unlink(missing_ok=True)
+        self.process.send_signal(signal.SIGINT)
+        self.stopping = True
 
     def shutdown(self):
         with self.lock:
             if not self._running():
                 raise RuntimeError('网页没有运行中的真机程序')
-            if not self.stopping:
-                self.stopping = True
-                if self.process_mode == 'gravity' and self.ready_path:
-                    try:
-                        self.ready_path.unlink()
-                    except FileNotFoundError:
-                        pass
-                self.process.send_signal(signal.SIGINT)
-            return {'ok': True, 'message': '已请求退出；程序将保持、回零并失能'}
+            self._request_shutdown()
+            return {'ok': True, 'message': '已请求退出，程序将保持、回零并失能'}

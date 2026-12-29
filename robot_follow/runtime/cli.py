@@ -3,6 +3,7 @@
 import argparse
 import math
 import os
+import platform
 from pathlib import Path
 
 HOME_SPEED_LIMIT_DEG_S = math.degrees(0.5)  # DigitalTwin safe_home max_vel in rad/s
@@ -23,8 +24,9 @@ def parse_args(argv=None):
                         "不传则用 follow.yaml 的 follow.gain_x")
     p.add_argument("--max-vel", type=float, default=None,
                    help="最大末端线速度 m/s；不传则用 follow.yaml 的 follow.max_vel")
-    p.add_argument("--camera", choices=["gemini2", "gemini305", "gemini336", "d435i"], default="gemini2",
-                   help="相机型号：gemini2（默认）、gemini305、gemini336 或 d435i")
+    p.add_argument("--camera", choices=["gemini2", "gemini305", "gemini336", "d435i", "webcam"], default="gemini2",
+                   help="相机型号：gemini2（默认）、gemini305、gemini336、d435i 或 webcam（电脑摄像头）")
+    p.add_argument("--webcam-device", help="电脑摄像头的 uvc- 设备标识，多台时必填")
     p.add_argument("--linear-palm-filter", action="store_true",
                    help="Gemini 305 使用原线性掌心滤波器，方便与默认 EKF 对照")
     p.add_argument("--gemini2-urdf-pose", action="store_true",
@@ -34,7 +36,7 @@ def parse_args(argv=None):
     p.add_argument("--home-speed", type=float, default=HOME_SPEED_LIMIT_DEG_S, metavar="DEG_S",
                    help="普通 HOME 速度上限，默认 0.5 rad/s（约 28.65°/s），可调低")
     p.add_argument("--stationary-joint-hold", action=argparse.BooleanOptionalAction,
-                   default=None, help="手掌静止时保持关节指令位置；不指定时使用相机配置")
+                   default=None, help="手掌静止时保持关节指令位置，默认使用相机配置。Gemini 305 有效单手始终在死区外跟随")
     p.add_argument("--keep-gripper-position", action="store_true",
                    help="与 --no-gripper 一起使用：保持夹爪当前位置")
     p.add_argument("--ir-emitter", choices=["auto", "on", "off"], default="auto",
@@ -48,9 +50,9 @@ def parse_args(argv=None):
     p.add_argument("--grasp-cfg",
                    default=str(PROJECT_ROOT / "config" / "grasp.yaml"),
                    help="捏合→夹爪映射配置文件路径")
-    p.add_argument("--detector-backend", default=os.environ.get("REBOT_DETECTOR_BACKEND", "cpu"),
+    p.add_argument("--detector-backend", default=os.environ.get("REBOT_DETECTOR_BACKEND"),
                    choices=["auto", "gpu", "cpu"],
-                   help="手掌检测推理后端：默认读取 REBOT_DETECTOR_BACKEND，未设置时用 cpu；gpu=强制GPU；"
+                   help="手掌检测推理后端：默认读取 REBOT_DETECTOR_BACKEND，Linux x86_64 有渲染设备时 305 默认 auto，其他默认 cpu；"
                         "auto=优先GPU，初始化失败时回退CPU")
     p.add_argument("--color-exposure", type=float, default=None, metavar="MS",
                    help="彩色手动曝光（毫秒）：不填=用 follow.yaml 的"
@@ -64,7 +66,7 @@ def parse_args(argv=None):
     p.add_argument("--no-arm", action="store_true",
                    help="纯视觉演练：不连接机械臂，只验证检测与映射")
     p.add_argument("--home-file", default=None,
-                   help="使用指定的 HOME JSON；默认使用 config/home_pose.json")
+                   help="指定自己保存的六轴绝对电机角 HOME JSON（弧度）。省略时只读本机 config/home_pose.json，项目不附带起点")
     p.add_argument("--allow-home-limit-recovery", action="store_true",
                    help="允许从软限位外向内移动到近限位 J2 HOME（需先确认路径安全）")
     p.add_argument("--home-j2-command-offset", type=float, default=0.0, metavar="DEG",
@@ -76,6 +78,18 @@ def parse_args(argv=None):
     p.add_argument("--web-auto-follow", action="store_true",
                    help="已停用：HOME 到位后需要主动启动跟随")
     args = p.parse_args(argv)
+    if args.detector_backend is None:
+        use_gpu = (args.camera == "gemini305" and platform.system() == "Linux"
+                   and platform.machine() == "x86_64"
+                   and any(os.access(path, os.R_OK | os.W_OK) for path in Path("/dev/dri").glob("renderD*")))
+        args.detector_backend = "auto" if use_gpu else "cpu"
     if args.detector_backend not in ("auto", "gpu", "cpu"):
         p.error("REBOT_DETECTOR_BACKEND 必须为 cpu、gpu 或 auto")
+    if args.webcam_device and args.camera != 'webcam':
+        p.error('--webcam-device 仅适用于 --camera webcam')
+    if args.camera == 'webcam':
+        if args.no_follow or args.distance is not None or args.color_exposure is not None or args.ir_emitter != 'auto':
+            p.error('电脑摄像头仅支持相对平面跟随，不使用距离、红外或曝光参数')
+        if args.web_control and (args.webcam_device or not os.environ.get('REBOT_CAMERA_SERIAL')):
+            p.error('请在真机控制中选择电脑摄像头')
     return args

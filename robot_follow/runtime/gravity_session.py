@@ -20,15 +20,42 @@ class GravitySession:
         self.robot, self.publisher, self.clock = robot, publisher, clock
         self.stop_event = threading.Event()
         self.sender = GravitySender(robot.io.arm, clock=clock)
+        self.cached = hasattr(robot, 'read_teaching_feedback')
+        self.sequences = None
         self.policy = None
         self.last_actual = None
-        self.last_sample = None
+        self.last_sample = self.last_read = None
         self.error = ''
         self.last_rate = 0.
         self.recent = deque(maxlen=100)
         self.attached = False
 
-    def _read(self):
+    def _read(self, *, step=False, startup=False, cancelled=None):
+        if self.cached:
+            q, sampled, sequences = self.robot.read_teaching_feedback(
+                startup=startup, cancelled=cancelled)
+            finished = self.clock()
+            q = np.asarray(q, dtype=float)
+            if (q.shape != (6,) or not np.isfinite(q).all() or len(sequences) != 6
+                    or not 0. <= finished - sampled <= .040):
+                raise RuntimeError('六轴示教反馈无效或超过 40 ms')
+            if self.sequences is not None and step:
+                # Keep the control-loop deadline independent of SDK packet age.
+                gap = finished - self.last_read
+                if not 0 < gap <= self.policy.max_sample_s:
+                    raise RuntimeError(f'关节反馈超时或时间无效，控制间隔 {gap*1000:.1f} ms')
+                # A poll can straddle two MIT cycles. Never differentiate a
+                # mixed/repeated frame, refresh its watchdog, or count it as still.
+                if any(new < old for new, old in zip(sequences, self.sequences)):
+                    raise RuntimeError('示教反馈序号回退')
+                if (any(new == old for new, old in zip(sequences, self.sequences))
+                        or sampled - self.last_sample < .001):
+                    if finished - self.last_sample > .040:
+                        raise RuntimeError('六轴示教反馈超过 40 ms 未更新')
+                    return None
+            self.sequences, self.last_read = sequences, finished
+            return q, sampled, finished
+
         started = self.clock()
         q, _ = self.robot.get_paced_feedback(self.stop_event)
         finished = self.clock()
@@ -38,11 +65,11 @@ class GravitySession:
             raise RuntimeError('实际关节反馈无效或读取超时')
         return q, started, finished
 
-    def start(self):
+    def start(self, *, cancelled=None):
         arm = self.robot.io.arm
-        if self.robot.is_stopping() or arm.motor_count != 7:
+        if (self.robot.is_stopping() or arm.motor_count != 7
+                or len(arm.motors) != 7 or len(arm.config.motors) != 7):
             raise RuntimeError('控制器正在停止或电机数量不匹配')
-        q, sampled, finished = self._read()
         # The model and configured vendor scale are nominal. Limit commands to
         # half the URDF effort limits until hardware commissioning.
         gravity, limits = gravity_model_parameters(self.robot)
@@ -54,9 +81,14 @@ class GravitySession:
         self.policy = GravityTeachingPolicy(
             gravity, jacobian,
             limits, hold_kp=kp, hold_kd=kd)
-        command = self.policy.update(q, finished)
+        q, sampled, finished = self._read(startup=True, cancelled=cancelled)
+        command = self.policy.update(q, sampled if self.cached else finished)
+        if self.robot.is_stopping() or (cancelled and cancelled()):
+            raise InterruptedError('示教启动已取消')
+        if self.cached and not 0 <= self.clock() - sampled <= .040:
+            raise RuntimeError('示教首帧在接管前已过期')
         self.sender.publish(command, sampled)
-        self.sender.attach()
+        self.sender.attach(self.robot)
         self.attached = True
         self.last_actual, self.last_sample = q.copy(), sampled
         self._publish(q, sampled, command, 10.)
@@ -88,8 +120,11 @@ class GravitySession:
                 raise RuntimeError('机械臂控制器正在停止')
             if self.sender.fault.is_set():
                 raise RuntimeError('关节反馈过期，已请求位置保持')
-            q, sampled, finished = self._read()
-            command = self.policy.update(q, finished)
+            sample = self._read(step=True)
+            if sample is None:
+                return None
+            q, sampled, finished = sample
+            command = self.policy.update(q, sampled if self.cached else finished)
             self.sender.publish(command, sampled)
             self.last_rate = 1. / max(sampled - self.last_sample, .001)
             self.last_actual, self.last_sample = q.copy(), sampled
@@ -112,16 +147,18 @@ class GravitySession:
         """Handoff from current measured pose and use the SDK return sequence."""
         if not self.attached:
             return
-        q, sampled, _ = self._read()
+        q, sampled, _ = self._read(startup=True)
 
         return_gravity = gravity_from_feedback(
             self.robot, q, sampled, self.policy.gravity, self.policy.torque_limit, self.clock)
         self.sender.prepare_return(q, return_gravity)
-        self.robot.stop()
+        try:
+            self.robot.stop()
+        except BaseException:
+            if not self.robot.io.arm.is_stopped:
+                raise
+            self.sender.finish_return()
+            self.attached = False
+            raise
         self.sender.finish_return()
         self.attached = False
-        if self.sender.return_fallback is not None:
-            print(f'[重力示教] 回零期间补偿已渐退为位置控制：{self.sender.return_warning}', flush=True)
-        elif self.sender.return_started is not None:
-            print(f'[重力示教] 回零 J4 重力前馈指令：交接 {self.sender.handoff[1][3]:.2f} Nm，'
-                  f'末帧 {self.sender.last_sent[1][3]:.2f} Nm', flush=True)

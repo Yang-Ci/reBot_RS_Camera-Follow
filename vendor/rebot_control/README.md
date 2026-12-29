@@ -50,11 +50,11 @@ Layer overview:
 - Continuous MIT position commands (200 Hz by default)
 - Per-joint speed limits for 7 motors (J1–J6 arm + CAN ID 7 gripper; 20°/s default, smoothed in the control loop)
 - Real-time MOS temperature monitoring of every motor (2 Hz by default)
-- Three-level temperature protection:
+- The following temperature thresholds are class defaults. This project loads 110, 125 and 140 °C from the [YAML configuration](config/rebotarm_rs.yaml).
   - ≥ 80°C: warning, keeps running
   - ≥ 100°C: stops motion, slowly returns to zero, then disables
   - ≥ 140°C: immediate emergency disable, no return-to-zero
-- Safe exit: pressing Esc, Ctrl+C, or calling `arm.stop()` returns the arm to zero along a smoothstep trajectory before disabling
+- Safe exit: pressing Esc, Ctrl+C, or calling `arm.stop()` uses a quintic trajectory and verifies measured motor stability before normal disable. See [parking and protection](../../docs/home-and-zero.md) for exceptional stops.
 - Pressing Ctrl+C again during return-to-zero aborts it and disables immediately
 - Reads actual positions before enabling to avoid sudden jumps at startup
 

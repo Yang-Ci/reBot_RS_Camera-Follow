@@ -4,8 +4,11 @@
 import copy
 import csv
 import importlib.util
+import json
 import os
+from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -83,6 +86,9 @@ class FakeOneEuro:
     def __init__(self, *args, **kwargs):
         self.x = None
 
+    def reset(self):
+        self.x = None
+
     def __call__(self, x, t=None):
         self.x = float(x) if self.x is None else self.x + 0.5 * (x - self.x)
         return self.x
@@ -120,6 +126,9 @@ class FakeRobot:
     def forward_kinematics(self):
         return {"position": np.array([0.10, 0.0, 0.30]),
                 "rotation": np.eye(3)}
+
+    def get_gripper_command_deg(self):
+        return self.gripper
 
     def get_gripper_deg(self):
         return self.gripper
@@ -191,7 +200,9 @@ adapter_module = types.ModuleType("rebot_adapter")
 adapter_module.URDF_PATH = "fake-arm.urdf"
 adapter_module.RebotAdapter = FakeRobot
 adapter_module.validate_home_recovery = lambda *args, **kwargs: False
+adapter_module.validate_home_workspace = lambda *args, **kwargs: None
 adapter_module.validate_home_target = lambda *args, **kwargs: False
+adapter_module.load_home_for_motion = lambda path: np.array(json.loads(Path(path).read_text())["home_joint_pos"])
 adapter_module.load_soft_joint_limits = lambda: (np.full(6, -3.), np.full(6, 3.))
 sys.modules["rebot_adapter"] = adapter_module
 
@@ -205,10 +216,14 @@ spec = importlib.util.spec_from_file_location(
     "palm_follow_grasp_offline", os.path.join(ROOT, "palm_follow_grasp.py"))
 main_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(main_module)
-main_module.HOME_JOINT_POS = np.zeros(6)
+
+# The fake arm starts at zero and its HOME move is a no-op. Keep its test
+# pose outside the project, independent of the operator's own settings.
+_fake_home_dir = tempfile.TemporaryDirectory()
+main_module._HOME_FILE = Path(_fake_home_dir.name) / "home.json"
+main_module._HOME_FILE.write_text(json.dumps({"home_joint_pos": [0.] * 6}))
 
 # Provide a synthetic URDF transform without depending on machine-specific assets.
-import json
 import urdf_camera_pose
 urdf_camera_pose.gemini2_nominal_tcp_camera = lambda *args, **kwargs: np.eye(4)
 

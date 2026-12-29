@@ -55,6 +55,18 @@ class LiveTelemetryTests(unittest.TestCase):
         self.assertEqual(fresh['source'], 'actual')
         self.assertEqual(stale['source'], 'command')
 
+    def test_palm_distance_rejects_stale_or_estimated_depth(self):
+        row = dict(fb_valid='0', q_cmd_valid='0', hand_source='rgb', visible='1', obs_z='.418',
+                   obs_age_ms='50', frozen='0', obs_bridged='0', obs_stale='0',
+                   following='1', ring_edge='.8')
+        state = state_from_row(ROOT, row, .03)
+        self.assertEqual(state['palm_distance_cm'], 41.8)
+        self.assertTrue(state['recentering'])
+        for change in (dict(visible='0'), dict(frozen='1'), dict(hand_source='lk'),
+                       dict(obs_bridged='1'), dict(obs_stale='1'), dict(obs_z='nan')):
+            self.assertIsNone(state_from_row(ROOT, {**row, **change}, .03)['palm_distance_cm'])
+        self.assertIsNone(state_from_row(ROOT, row, .21)['palm_distance_cm'])
+
     def test_gravity_ready_state_is_exposed(self):
         row = {'fb_valid': '1', 'fb_age_ms': '10', 'fb_rate_hz': '20',
                'gravity_state': 'LOCKED', 'home_ready': '1', 'zero_recovery': '1'}

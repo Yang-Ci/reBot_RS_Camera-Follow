@@ -38,7 +38,12 @@ reBot Arm B601-RS 机械臂适配层
 import os
 import sys
 import time
+import threading
+from functools import partial
 import numpy as np
+
+from robot_follow.configuration.joint_limits import JOINT_LIMIT_MARGIN, motor_limits
+from robot_follow.configuration.joint_coordinates import model_reference, load_joint_config, load_home
 
 try:
     import pinocchio as pin
@@ -61,11 +66,6 @@ URDF_PATH = os.path.expanduser(os.environ.get(
 B601_RS_JOINT_NAMES = ["joint1", "joint2", "joint3",
                        "joint4", "joint5", "joint6"]
 
-# 软件关节限位（弧度）。rebot_control 明确声明【不含软件限位】，必须在这里加。
-# 先用 URDF 里的 limit 再向内收 10° 作为保守值，跑顺后再放宽。
-JOINT_LIMIT_MARGIN = np.deg2rad(10.0)
-
-
 def clamp_recovery_target(current, proposed, lower, upper):
     """Do not snap joints outside soft limits; allow only inward recovery."""
     current = np.asarray(current, dtype=float)
@@ -87,6 +87,9 @@ def validate_home_target(target, lower, upper, *, enabled=False):
     outside = (target < lower) | (target > upper)
     if not np.any(outside):
         return False
+    if outside[5]:
+        raise ValueError(f'HOME 的 J6 超出当前零点的软限位 '
+                         f'{np.rad2deg(lower[5]):.1f}° 至 {np.rad2deg(upper[5]):.1f}°')
     if not enabled:
         raise ValueError('HOME 超出软限位；需要显式启用向内恢复模式')
     if np.any(outside & (np.arange(6) != 1)) or target[1] >= lower[1]:
@@ -114,37 +117,59 @@ def validate_home_recovery(current, target, lower, upper, *, enabled=False):
     return True
 
 
+# q_model = q_motor + offset. SDK targets and stored HOME angles stay in
+# motor coordinates. Freeze one calibration for the lifetime of this process.
+_CALIBRATION = load_joint_config()
+JOINT_OFFSET = np.array(_CALIBRATION['joint_offset_rad'], dtype=np.float64)
+JOINT_OFFSET.setflags(write=False)
+
+
+def current_calibration():
+    reference = model_reference(_CALIBRATION)
+    expected = os.environ.get('REBOT_HOME_CALIBRATION_ID')
+    if (expected is not None and expected != reference['calibration_id']) or model_reference(load_joint_config()) != reference:
+        raise ValueError('关节模型配置在运行中发生变化，请重新启动程序')
+    return _CALIBRATION
+
+
+def load_home_for_motion(path):
+    return np.asarray(load_home(path, current_calibration()), dtype=float)
+
+
+def model_motor_limits(model, joint_names=B601_RS_JOINT_NAMES):
+    lower, upper = [], []
+    for name in joint_names:
+        if not model.existJointName(name):
+            raise ValueError(f'URDF 中缺少关节 {name}')
+        qi = model.joints[model.getJointId(name)].idx_q
+        lower.append(model.lowerPositionLimit[qi])
+        upper.append(model.upperPositionLimit[qi])
+    lo, hi = motor_limits(lower, upper, _CALIBRATION)
+    return np.asarray(lo), np.asarray(hi)
+
+
+def validate_home_workspace(pose, workspace, *, near_limit=False):
+    """Check the actual HOME in the active workspace with the current model."""
+    from robot_follow.runtime.home_profiles import validate_home_pose
+    model = pin.buildModelFromUrdf(URDF_PATH)
+    lower, upper = model_motor_limits(model)
+    if near_limit and validate_home_target(pose, lower, upper, enabled=True):
+        lower[1] = pose[1]  # The explicit J2 recovery check already established its floor.
+
+    def fk(value):
+        data = model.createData()
+        full = pin.neutral(model)
+        for i, name in enumerate(B601_RS_JOINT_NAMES):
+            full[model.joints[model.getJointId(name)].idx_q] = value[i] + JOINT_OFFSET[i]
+        pin.forwardKinematics(model, data, full)
+        return data.oMi[model.getJointId(B601_RS_JOINT_NAMES[-1])].translation.copy()
+    return validate_home_pose(pose, lower, upper, fk, workspace)
+
+
 def load_soft_joint_limits(urdf_path=URDF_PATH, joint_names=B601_RS_JOINT_NAMES):
     """Load the same soft limits as RebotAdapter without opening CAN."""
-    model = pin.buildModelFromUrdf(os.path.expanduser(urdf_path))
-    lower = np.zeros(6)
-    upper = np.zeros(6)
-    for i, name in enumerate(joint_names):
-        if not model.existJointName(name):
-            raise ValueError(f'URDF 中缺少关节 {name}: {urdf_path}')
-        qi = model.joints[model.getJointId(name)].idx_q
-        lower[i] = model.lowerPositionLimit[qi] + JOINT_LIMIT_MARGIN
-        upper[i] = model.upperPositionLimit[qi] - JOINT_LIMIT_MARGIN
-    return lower, upper
+    return model_motor_limits(pin.buildModelFromUrdf(os.path.expanduser(urdf_path)), joint_names)
 
-# ── 关节零位修正（2026-09-30 手眼+零位联合标定实测）──────────────
-# SDK 上报的关节角零位与 URDF 的关节零位存在固定小偏差
-# （实测约 J2=0.75° J3=0.46° J4=-2.06° J5=-2.21°）。
-# 不加修正时 FK 平移与实物系统性偏差 ~30%，手眼标定/视觉伺服全挂。
-# 修正只作用于 FK/雅可比（_build_q_full），不影响下发给 SDK 的角度。
-import json as _json
-_JOINT_OFFSET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                  "config", "joint_offset.json")
-if os.path.exists(_JOINT_OFFSET_FILE):
-    with open(_JOINT_OFFSET_FILE) as _f:
-        JOINT_OFFSET = np.array(_json.load(_f)["joint_offset_rad"],
-                                dtype=np.float64)
-    print(f"[RebotAdapter] 已加载关节零位修正 (度): "
-          f"{np.rad2deg(JOINT_OFFSET).round(2).tolist()}")
-else:
-    JOINT_OFFSET = np.zeros(6)
-    print("[RebotAdapter] ⚠️ 未找到 joint_offset.json，FK 将不带零位修正。"
-          "请先核对适用于当前机械臂的零位数据")
 
 # 每关节最大速度（弧度/秒）——双保险之一（控制层也有限幅）
 # 左右跟随的速度上限 ≈ J1 限速 × 臂展，这是横向跟随的物理瓶颈。
@@ -165,7 +190,7 @@ GRIPPER_SOFT_LIMIT_DEG = (-100.0, 400.0)    # 角度硬限幅（兜底保护；
                                             # 且应落在本范围内）
 
 # 控制周期（位置目标积分步长）
-CTRL_DT = 0.02   # 仅作 dt 钳制参照；实际积分用墙上时钟，主循环 100Hz 下行为不变
+CTRL_DT = 0.02   # 未指定控制周期的调用方沿用原有积分上限
 
 
 # ─────────────────────────────────────────────────────────────
@@ -179,8 +204,14 @@ def _stop_after_failed_start(stop):
         raise RuntimeError(f'初始化失败后回零失能也失败: {exc}') from exc
 
 
+def _require_return_complete(arm):
+    if not arm.normal_return_complete:
+        error = arm.last_error or '零位未确认、温度保护或失能指令未成功'
+        raise RuntimeError(f'机械臂未正常回零，{error}')
+
+
 class _ArmIO:
-    def __init__(self):
+    def __init__(self, thermal_return_factory=None):
         # rebot_control 是源码仓库（无 pip 包），真实包名为 rebot，
         # 控制器类为 ReBotRSMITController（已在本地仓库核对：
         # set_joint_angles 收 7 个【度】(6关节+夹爪)、set_max_speeds 单位度/秒、
@@ -189,6 +220,10 @@ class _ArmIO:
             sys.path.insert(0, REBOT_CONTROL_PATH)
         from rebot import ReBotRSMITController
         self.arm = ReBotRSMITController()
+        if thermal_return_factory is not None:
+            if [motor.motor_id for motor in self.arm.config.motors] != list(range(1, 8)):
+                raise ValueError('手势跟随要求 J1–J6 和 J7 夹爪按电机编号排列')
+            self.arm.thermal_return_factory = partial(thermal_return_factory, arm=self.arm)
         # enable_esc=False：SDK 的 Esc/SIGINT 拦截会在主线程内阻塞数秒
         # 执行回零（视觉窗口冻结"卡死"的根源），且与主程序的清理路径
         # 竞争（二次 Ctrl+C 半途失能电机、相机管道被二次关闭）。
@@ -199,17 +234,14 @@ class _ArmIO:
             # 安全速度包络（度/秒）；第 7 项为夹爪
             self.arm.set_max_speeds(np.rad2deg(MAX_JOINT_SPEED).tolist()
                                     + [GRIPPER_SPEED_DEG_S])
+            # connect() seeded the command from the measured J7 position.
+            # Never substitute a closed gripper when a fresh read fails.
+            self.gripper_deg = float(self.arm.get_command_angles()[6])
+            if not np.isfinite(self.gripper_deg):
+                raise RuntimeError('夹爪初始角度无效')
         except BaseException:
-            # start 可能已经连接或使能，初始化失败也走同一回零失能路径。
             _stop_after_failed_start(self.stop)
             raise
-        # 夹爪（J7）目标角：初始化时读一次实际角度作为初始目标（防止使能瞬间
-        # 夹爪猛动），之后由 set_gripper_deg() 更新。
-        # 同步 CAN 读（read_joint_angles 是阻塞式 CAN 往返，官方建议 ≤30Hz）
-        try:
-            self.gripper_deg = float(self.arm.read_joint_angles()[6])
-        except Exception:
-            self.gripper_deg = 0.0
 
     def send_joint_positions_deg(self, q_deg_7):
         self.arm.set_joint_angles(q_deg_7)      # 7 个数：6 关节 + 夹爪保持
@@ -229,12 +261,16 @@ class _ArmIO:
         解释器会把「失能电机/关闭 CAN」杀在半路上。
         """
         self.arm.stop(return_to_zero=True, wait=True)
+        _require_return_complete(self.arm)
 
 
 # ─────────────────────────────────────────────────────────────
 # 对外适配器：接口对齐 Panthera
 # ─────────────────────────────────────────────────────────────
 class RebotAdapter:
+    _gravity_local = threading.local()
+    command_period = CTRL_DT
+
     def __init__(self, urdf_path=URDF_PATH, joint_names=B601_RS_JOINT_NAMES):
         # Pinocchio 模型（运动学 + 重力项）
         self.model = pin.buildModelFromUrdf(os.path.expanduser(urdf_path))
@@ -242,25 +278,16 @@ class RebotAdapter:
         self.joint_names = joint_names
         self.motor_count = 6
 
-        # 关节限位（从 URDF 读取并内收 margin）
-        self.q_min = np.zeros(6)
-        self.q_max = np.zeros(6)
-        for i, name in enumerate(joint_names):
-            if not self.model.existJointName(name):
-                raise ValueError(f"URDF 中缺少关节 {name}: {urdf_path}")
-            jid = self.model.getJointId(name)
-            qi = self.model.joints[jid].idx_q
-            self.q_min[i] = self.model.lowerPositionLimit[qi] + JOINT_LIMIT_MARGIN
-            self.q_max[i] = self.model.upperPositionLimit[qi] - JOINT_LIMIT_MARGIN
-
-        # URDF 校验通过后才连接和使能机械臂。
-        self.io = _ArmIO()
+        self.q_min, self.q_max = model_motor_limits(self.model, joint_names)
+        # Check the active model and any custom limits before connecting to CAN.
+        self.calibration = current_calibration()
+        self.io = _ArmIO(thermal_return_factory=self._prepare_position_return)
 
         # 速度伺服的状态：当前位置目标（初始 = 当前实际位置，防止使能瞬间跳动）
         try:
             q_now = self.get_current_pos()
             self._q_target = q_now.copy()
-            self._last_cmd_time = time.time()
+            self._last_cmd_time = time.monotonic()
         except BaseException:
             _stop_after_failed_start(self.io.stop)
             raise
@@ -275,13 +302,45 @@ class RebotAdapter:
         """
         return np.deg2rad(self.io.read_joint_positions_deg())
 
-    def _read_joint_cache(self):
+    def read_teaching_feedback(self, *, startup=False, cancelled=None):
+        """Use complete, distinct MIT replies. Never issue a synchronous CAN sweep."""
+        if startup:
+            motors = self.io.arm.motors[:6]
+            if len(motors) != 6:
+                raise RuntimeError('示教需要六轴反馈')
+            started = time.monotonic()
+            initial = [m.get_state_snapshot() for m in motors]
+            while True:
+                if self.is_stopping() or (cancelled and cancelled()):
+                    raise InterruptedError('示教已取消')
+                samples = [m.get_state_snapshot() for m in motors]
+                if time.monotonic() - started > .100:
+                    raise TimeoutError('示教等待新反馈超过 100 ms')
+                if any(s is not None and old is not None and s.feedback_sequence < old.feedback_sequence
+                       for s, old in zip(samples, initial)):
+                    raise RuntimeError('示教反馈序号回退')
+                if all(s is not None and (old is None or s.feedback_sequence > old.feedback_sequence)
+                       and time.monotonic() - s.feedback_age_s >= started
+                       for s, old in zip(samples, initial)):
+                    break
+                time.sleep(.002)
+        actual, stamp, samples = self._read_joint_cache(require_running=True)
+        return actual, stamp, tuple(s.feedback_sequence for s in samples)
+
+    def _read_joint_cache(self, *, require_running=False):
         """Read SDK reply caches without sending CAN requests. Time the oldest axis."""
         started = time.monotonic()
         motors = self.io.arm.motors[:6]
         samples = [motor.get_state_snapshot() for motor in motors]
         if len(samples) != 6 or any(sample is None for sample in samples):
             raise RuntimeError('关节反馈缓存不完整')
+        if require_running:
+            for i, (sample, motor) in enumerate(zip(samples, motors), 1):
+                state = sample.state
+                cached = motor.get_state()
+                if (state.can_id != i or state.status_code != 2 or (state.arbitration_id >> 16) & 0x3f
+                        or getattr(state, 'fault_code', 0) or cached is None or cached.fault_code):
+                    raise RuntimeError(f'示教 J{i} 反馈编号异常或驱动未正常运行')
         ages = np.array([sample.feedback_age_s for sample in samples])
         actual = np.array([sample.state.pos for sample in samples])
         stamp = started - float(np.max(ages))
@@ -294,6 +353,21 @@ class RebotAdapter:
     def read_recent_joint_positions(self):
         actual, stamp, _ = self._read_joint_cache()
         return actual, stamp
+
+    def get_j5_diagnostics(self):
+        # Read the SDK cache only. This MotorBridge version omits fault_code
+        # when constructing get_state_snapshot().state, even on a fault.
+        try:
+            state = self.io.arm.motors[4].get_state()
+        except Exception:
+            return {}
+        result = {}
+        for key, attr in (('j5_fault_code', 'fault_code'), ('j5_status_code', 'status_code'),
+                          ('j5_torque_nm', 'torq'), ('j5_mos_c', 't_mos')):
+            value = getattr(state, attr, None)
+            if isinstance(value, (float, int)) and np.isfinite(value):
+                result[key] = value
+        return result
 
     def get_cached_feedback(self, *, include_velocity=False):
         actual, stamp, samples = self._read_joint_cache()
@@ -350,13 +424,13 @@ class RebotAdapter:
     def joint_vel_cmd(self, dq_rad):
         """
         对应 Panthera.Joint_Vel(dq)：关节速度指令。
-        实现方式：积分成位置目标后下发（50Hz）。
+        实现方式：按实际经过时间积分，更新 SDK 的最新位置目标。
         dq_rad: 6 维关节速度（rad/s），None 或全零 = 保持
         """
-        now = time.time()
+        now = time.monotonic()
         # dt 上限钳制到 3 个控制周期：hold()/move_to_joints() 之后或循环卡顿
         # 时若不钳制，积分项 dq*dt 会让目标位置跳变一大步（安全隐患）
-        dt = min(max(now - self._last_cmd_time, 1e-3), 3 * CTRL_DT)
+        dt = min(max(now - self._last_cmd_time, 0.), 3 * self.command_period)
         self._last_cmd_time = now
 
         if dq_rad is not None:
@@ -391,7 +465,7 @@ class RebotAdapter:
     def hold(self):
         """保持当前位置（丢手/暂停时调用）。用内部下发值重锚定，无 CAN I/O。"""
         self._q_target = self.get_command_pos().copy()
-        self._last_cmd_time = time.time()   # 重置积分时钟，防止恢复后 dt 过大
+        self._last_cmd_time = time.monotonic()   # 重置积分时钟，防止恢复后 dt 过大
         q_deg = np.rad2deg(self._q_target).tolist()
         q_deg.append(self._gripper_keep_deg())
         self.io.send_joint_positions_deg(q_deg)
@@ -481,26 +555,21 @@ class RebotAdapter:
         if wait:
             self.io.arm.set_max_speeds(np.rad2deg(MAX_JOINT_SPEED).tolist()
                                        + [GRIPPER_SPEED_DEG_S])
-        self._last_cmd_time = time.time()   # 重置积分时钟，防止之后 dt 过大
+        self._last_cmd_time = time.monotonic()   # 重置积分时钟，防止之后 dt 过大
 
     def stop(self):
         self.io.stop()
 
+    def _prepare_position_return(self, previous, actual, sampled, *, arm=None):
+        from robot_follow.control.gravity_sender import GravitySender
+        sender = GravitySender(arm if arm is not None else self.io.arm)
+        return sender.prepare_supported_return(previous, actual, sampled, self)
+
     def stop_from_position_hold(self):
         """Transfer a settled MIT position hold to gravity-assisted return."""
-        from robot_follow.control.gravity_sender import GravitySender
         arm = self.io.arm
-        sender = GravitySender(arm)
-
-        def prepare(previous, actual, sampled):
-            return sender.return_from_position_hold(previous, actual, sampled, self)
-
-        arm.stop(return_to_zero=True, wait=True, position_return_factory=prepare)
-        if sender.return_fallback is not None:
-            print(f'[普通退出] 回零补偿渐退为位置控制：{sender.return_warning}', flush=True)
-        elif sender.return_started is not None:
-            print(f'[普通退出] 回零 J4 重力前馈指令：交接 0.00 Nm，'
-                  f'末帧 {sender.last_sent[1][3]:.2f} Nm', flush=True)
+        arm.stop(return_to_zero=True, wait=True, position_return_factory=self._prepare_position_return)
+        _require_return_complete(arm)
 
     def _gripper_keep_deg(self):
         # 夹爪（J7）目标角：初始化时读取并缓存，之后由 set_gripper_deg() 更新。
@@ -549,7 +618,12 @@ class RebotAdapter:
     def gravity_torque(self, q_rad):
         """对应 Panthera.get_Gravity(q)：广义重力项（标定拖拽模式用）"""
         q_full = self._build_q_full(q_rad)
-        g_full = pin.computeGeneralizedGravity(self.model, self.data, q_full)
+        # Thermal shutdown can overlap the last FK or teaching computation.
+        local = self._gravity_local
+        if getattr(local, 'model', None) is not self.model:
+            local.data = self.model.createData()
+            local.model = self.model
+        g_full = pin.computeGeneralizedGravity(self.model, local.data, q_full)
         cols = [self.model.joints[self.model.getJointId(n)].idx_v
                 for n in self.joint_names]
         return g_full[cols]

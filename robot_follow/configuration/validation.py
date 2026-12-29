@@ -24,6 +24,8 @@ def validate_follow_cfg(cfg):
         (0.0 < f["gain_x"] <= 2.5, "gain_x 须在 (0, 2.5]"),
         (0.0 < f["max_vel"] <= 0.70, "max_vel 须在 (0, 0.70]m/s"),
         (0.0 < f["max_vel_joint"] <= 2.0, "max_vel_joint 须在 (0, 2.0]rad/s"),
+        (0. <= f.get("palm_stop_transport_ms", 0.) <= 80.,
+         "palm_stop_transport_ms 须在 0~80ms"),
         (f["position_deadband"] > 0.0, "position_deadband 必须为正"),
         (f["deadband_hysteresis"] >= 1.0, "deadband_hysteresis 不得小于 1"),
         (f["kf_ff_deadband_on"] > f["kf_ff_deadband_off"] >= 0.0,

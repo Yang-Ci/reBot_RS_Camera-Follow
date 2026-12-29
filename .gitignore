@@ -11,3 +11,7 @@ config/hand_eye_calibration_d435i.json
 .venv-refactor/
 config/home_profiles/
 .deployed-revision
+
+# Machine-specific hand arm calibration and local backups
+config/joint_offset.local.json
+config/home_pose*.json

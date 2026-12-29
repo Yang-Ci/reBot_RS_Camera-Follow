@@ -50,6 +50,17 @@ class StartupCleanupTests(unittest.TestCase):
         with mock.patch.object(sys, 'argv', ['palm_follow_grasp.py', '--headless'] + argv):
             module.main()
 
+    def test_missing_home_blocks_motion_before_devices_open(self):
+        missing = str(Path(module._HOME_FILE).with_name('missing.json'))
+        with mock.patch.object(module, '_HOME_FILE', missing):
+            with self.assertRaisesRegex(ValueError, '未找到 HOME'):
+                self.run_main([])
+        # An invalid explicit selection must never fall back to a local pose.
+        with self.assertRaisesRegex(ValueError, '未找到 HOME'):
+            self.run_main(['--home-file', missing])
+        self.assertFalse(TrackedCamera.instances)
+        self.assertFalse(namespace['FakeRobot'].instances)
+
     def test_invalid_gripper_config_is_rejected_before_camera_open(self):
         original = module.load_grasp_cfg
         def invalid(path):
@@ -62,7 +73,8 @@ class StartupCleanupTests(unittest.TestCase):
         self.assertEqual(TrackedCamera.instances, [])
 
     def test_detector_failure_closes_camera(self):
-        with mock.patch.object(module, 'PalmDetector', side_effect=RuntimeError('detector failed')):
+        with mock.patch.object(module, '_HOME_FILE', ''), \
+                mock.patch.object(module, 'PalmDetector', side_effect=RuntimeError('detector failed')):
             with self.assertRaisesRegex(RuntimeError, 'detector failed'):
                 self.run_main(['--no-arm'])
         self.assertTrue(TrackedCamera.instances[-1].stopped)

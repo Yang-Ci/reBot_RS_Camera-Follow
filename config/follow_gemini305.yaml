@@ -1,10 +1,13 @@
 follow:
+  distance: 0.40
   gain: 2.1
   gain_x: 2.1
   max_vel: 0.40
   hybrid_max_frames: 30  # 0.5 s at the maximum 60 FPS
   position_deadband: 0.03
   deadband_hysteresis: 1.6666666666666667
-  stationary_joint_hold: true
+  stationary_joint_hold: false
+  # 848×480@60 下从本机记录估算的取帧延迟，仅用于停手判断的关节反馈对齐。
+  palm_stop_transport_ms: 40
 workspace:
-  min: [-0.40, -0.12, 0.03]  # 基座系 X/Y/Z 下限（米）
+  min: [-0.40, -0.42, 0.03]  # Y 负向由 0.42 m 水平半径约束，不再单设 -0.12 m 截止线

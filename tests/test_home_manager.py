@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -11,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'web'))
 from home_manager import HomeManager
 from robot_process import RobotProcess
+from hand_fixtures import add_calibration
 from robot_follow.runtime.home_profiles import save_profile
 
 
@@ -20,7 +22,18 @@ class HomeManagerTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.manager = HomeManager(self.root)
-        self.path = save_profile(self.manager.directory, '用户甲', [0] * 6, [.1, .2, .3])
+        self.calibration = add_calibration(self.root)
+        self.path = save_profile(self.manager.directory, '用户甲', [0] * 6, [.1, .2, .3], self.calibration)
+
+    def test_start_requires_a_home_even_if_one_named_profile_exists(self):
+        (self.root / 'config/home_pose.json').unlink()
+        robot = RobotProcess(self.root)
+        with mock.patch.object(robot, 'cameras') as scan, mock.patch('robot_process.subprocess.Popen') as spawn:
+            for profile in (None, ''):
+                with self.assertRaisesRegex(ValueError, '设置 HOME'):
+                    robot.start(camera='gemini305', home_profile=profile)
+            scan.assert_not_called()
+            spawn.assert_not_called()
 
     def test_list_and_check_revalidate_before_use(self):
         item = self.manager.list()[0]
@@ -67,6 +80,93 @@ class HomeManagerTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, '新鲜的实际反馈'):
                     robot.save_gravity_home('测试')
             validate.assert_not_called()
+
+    def test_existing_profiles_remain_visible_but_cannot_start_after_rezero(self):
+        self.calibration['joint_offset_rad'][0] += .01
+        (self.root / 'config/joint_offset.local.json').write_text(json.dumps(self.calibration))
+        self.assertIn('未绑定', self.manager.list()[0]['error'])
+        with mock.patch('home_manager.subprocess.run') as run:
+            with self.assertRaisesRegex(ValueError, '未绑定'):
+                self.manager.checked_path(self.path.stem)
+            with self.assertRaisesRegex(ValueError, '未绑定'):
+                self.manager.check_default()
+            run.assert_not_called()
+
+    def test_manual_home_save_rejects_stale_browser_calibration(self):
+        robot = RobotProcess(self.root)
+        with mock.patch.object(robot.homes, 'validate') as validate:
+            with self.assertRaisesRegex(ValueError, '刷新'):
+                robot.save_home('桌面', [0.]*6, 'previous')
+            validate.assert_not_called()
+            token = robot.homes.calibration_id()
+            robot.save_home('桌面', [0.]*6, token)
+            validate.assert_called_once_with('桌面', [0.]*6, save=True, calibration_id=token)
+
+    def test_setting_first_absolute_home_needs_only_name_and_six_angles(self):
+        (self.root / 'config/joint_offset.json').write_text(json.dumps({'joint_offset_rad': [.03]*6}))
+        (self.root / 'config/home_pose.json').unlink()
+        robot = RobotProcess(self.root)
+        angles = [15., 24., 30., -9., 2., 6.]
+        with mock.patch.object(robot.homes, 'validate') as validate:
+            robot.save_home('起点', angles)
+            validate.assert_called_once_with('起点', angles, save=True, calibration_id=robot.homes.calibration_id())
+
+    def test_postvalidation_requires_new_locked_frame_and_same_pose(self):
+        robot = RobotProcess(self.root)
+        robot.process_mode = 'gravity'
+        robot.process = mock.Mock()
+        robot.gravity_calibration = robot.homes.calibration_id()
+        robot.telemetry = mock.Mock()
+        initial = {'phase': 'gravity', 'home_ready': '1', 'gravity_state': 'LOCKED',
+                   'fb_age_ms': '0', 'fb_valid': '1', 'host_time': str(time.monotonic()),
+                   **{f'q_act_{i}': '0' for i in range(1, 7)}}
+        def fresh(**kw):
+            return ({**initial, 'host_time': str(time.monotonic()), **kw}, 0.)
+        with mock.patch.object(robot, '_ready', return_value=True), \
+                mock.patch.object(robot.homes, 'validate'), \
+                mock.patch.object(robot, '_return_and_save') as save:
+            for change in ({'gravity_state': 'FOLLOW'}, {'q_act_4': '.01'},
+                           {'servo_failed': '1'}, {'fb_age_ms': '-1'}):
+                samples = iter([(initial, .01), (initial, .02), None])
+                robot.telemetry.latest.side_effect = lambda: next(samples, fresh(**change))
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    robot.save_gravity_home('测试')
+                save.assert_not_called()
+                robot.process.send_signal.assert_not_called()
+
+    def test_queued_feedback_alone_cannot_authorize_shutdown_or_save(self):
+        robot = RobotProcess(self.root)
+        robot.process_mode = 'gravity'
+        robot.process = mock.Mock()
+        robot.gravity_calibration = robot.homes.calibration_id()
+        robot.telemetry = mock.Mock()
+        row = {'phase': 'gravity', 'home_ready': '1', 'gravity_state': 'LOCKED',
+               'fb_age_ms': '0', 'fb_valid': '1', 'host_time': str(time.monotonic()),
+               **{f'q_act_{i}': '0' for i in range(1, 7)}}
+        robot.telemetry.latest.return_value = (row, .01)
+        with mock.patch.object(robot, '_ready', return_value=True), \
+                mock.patch.object(robot.homes, 'validate'):
+            with self.assertRaisesRegex(RuntimeError, '300 ms'):
+                robot.save_gravity_home('测试')
+        robot.process.send_signal.assert_not_called()
+
+    def test_manual_shutdown_can_interrupt_model_validation_and_blocks_save(self):
+        robot = RobotProcess(self.root)
+        robot.process_mode = 'gravity'
+        robot.process = mock.Mock()
+        robot.process.poll.return_value = None
+        robot.gravity_calibration = robot.homes.calibration_id()
+        def interrupt(*args, **kwargs):
+            self.assertFalse(robot.lock.locked())
+            with self.assertRaisesRegex(RuntimeError, '重复保存'):
+                robot.save_gravity_home('再次保存')
+            robot.shutdown()
+        with mock.patch.object(robot, '_stable_gravity_pose', return_value=[0.]*6), \
+                mock.patch.object(robot.homes, 'validate', side_effect=interrupt):
+            with self.assertRaisesRegex(RuntimeError, '已退出或切换'):
+                robot.save_gravity_home('测试')
+        robot.process.send_signal.assert_called_once()
+        self.assertIsNone(robot.home_save)
 
     def test_gravity_save_does_not_claim_success_when_return_was_aborted(self):
         robot = RobotProcess(self.root)
@@ -121,6 +221,24 @@ class HomeManagerTests(unittest.TestCase):
             self.assertEqual(robot.process.signals, [signal.SIGINT, signal.SIGINT])
             robot.process.returncode = 0
             robot.status()
+
+    def test_controller_initiated_stop_overrides_a_lingering_ready_marker(self):
+        robot = RobotProcess(self.root)
+        robot.process = mock.Mock(pid=827)
+        robot.process.poll.return_value = None
+        robot.ready_path = self.root / 'ready'
+        robot.ready_path.write_text('827')
+        robot.log_path = self.root / 'run.log'
+        robot.log_path.write_text('[thermal] warning J7 110.0\n')
+        self.assertTrue(robot.status()['ready'])
+        with robot.log_path.open('a') as stream:
+            stream.write('[thermal] return J7 125.0\n')
+        with self.assertRaises(RuntimeError):
+            robot.follow(True)
+        state = robot.status()
+        self.assertFalse(state['ready'])
+        self.assertTrue(state['stopping'])
+        robot.process.send_signal.assert_not_called()
 
     def test_start_passes_only_validated_profile_path(self):
         robot = RobotProcess(self.root)

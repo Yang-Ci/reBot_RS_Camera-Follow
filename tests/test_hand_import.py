@@ -45,6 +45,26 @@ with patch.object(hand.time, 'monotonic', side_effect=[100.0, 100.0, 99.0, 101.0
         assert detector.detect(frame) == (None, None, None)
 assert timestamps == [100000, 100001, 100002, 101000], timestamps
 
+# A GPU that fails its first inference must be released before CPU fallback.
+from unittest.mock import Mock
+python.BaseOptions = types.SimpleNamespace(Delegate=types.SimpleNamespace(GPU='gpu', CPU='cpu'))
+gpu = Mock()
+gpu.detect_for_video.side_effect = RuntimeError('EGL unavailable')
+cpu = Mock()
+with patch.object(hand.PalmDetector, '_create', side_effect=[gpu, cpu]), patch('os.path.exists', return_value=True):
+    recovered = hand.PalmDetector(backend='auto', lock_target=True)
+    assert recovered.backend == 'cpu' and recovered.detector is cpu
+    assert recovered.identity is not None and recovered.detected_count == 0
+    gpu.close.assert_called_once()
+    cpu.detect_for_video.assert_not_called()
+with patch.object(hand.PalmDetector, '_create', return_value=gpu), patch('os.path.exists', return_value=True):
+    try:
+        hand.PalmDetector(backend='gpu', lock_target=True)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('forced GPU should report the failure')
+
 # Losing features on one side must not shift the estimated center.
 bridge = hand.LKPalmBridge()
 frame = np.zeros((128, 128, 3), dtype=np.uint8)

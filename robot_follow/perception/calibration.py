@@ -1,10 +1,10 @@
 """Verify camera and joint-offset provenance before hardware control."""
 
-import json
-import os
 from pathlib import Path
 
 import numpy as np
+
+from robot_follow.configuration.joint_coordinates import load_joint_config
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,11 +28,7 @@ def verify_d435i_calibration(camera, calibration):
 def verify_calibration_joint_offset(calibration):
     recorded_offset = calibration.get("joint_offset_rad")
     if recorded_offset is not None:
-        offset_path = os.path.join(PROJECT_ROOT, "config", "joint_offset.json")
-        if not os.path.exists(offset_path):
-            raise ValueError("标定时的关节零位配置不存在，请重新检查标定")
-        with open(offset_path) as f:
-            current_offset = np.asarray(json.load(f)["joint_offset_rad"], dtype=float)
+        current_offset = np.asarray(load_joint_config(PROJECT_ROOT)['joint_offset_rad'], dtype=float)
         recorded_offset = np.asarray(recorded_offset, dtype=float)
         if (current_offset.shape != (6,) or recorded_offset.shape != (6,) or
                 not np.all(np.isfinite(current_offset)) or

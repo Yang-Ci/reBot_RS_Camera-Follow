@@ -20,19 +20,120 @@ class PalmIdentityTests(unittest.TestCase):
             self.assertEqual(lock.select([hand(0, .4)], 1, .02*i), 0)
         return lock
 
-    def test_reordered_detections_keep_owner_then_accept_a_persistent_solo_palm(self):
+    def test_empty_wrist_frame_releases_rival_and_accepts_new_single_hand(self):
+        lock = self.acquired()
+        lock.release_on_empty = lock.keep_owner = True
+        owner = lock.target
+        lock.wrist_reference = (owner, .75)
+        lock.select([hand(0, .42), hand(1, .75, 'Left')], 2, .08)
+        self.assertIsNone(lock.select([hand(0, .75, 'Left')], 1, .12))
+        # A malformed detection still counts as a hand in view.
+        self.assertIsNone(lock.select([], 1, .16))
+        self.assertIsNotNone(lock.target)
+        self.assertIsNone(lock.select([], 0, .20))
+        self.assertIsNone(lock.target)
+        self.assertFalse(lock.allow_bridge)
+        self.assertEqual(lock.select([hand(0, .75, 'Left')], 1, .24), 0)
+        self.assertTrue(lock.target.uncontested)
+        self.assertIsNot(lock.target.visual_track, owner.visual_track)
+        np.testing.assert_array_equal(lock.velocity, np.zeros(2))
+
+    def test_two_detections_after_timeout_can_resolve_only_one_in_range(self):
+        lock = self.acquired()
+        lock.keep_owner = True
+        lock.wrist_reference = (lock.target, .75)
+        self.assertEqual(lock.select([hand(0, .42), hand(1, .10, z=1.02)], 2, .08), 0)
+        self.assertIsNone(lock.select([hand(0, .11, z=1.02)], 1, .12))
+        self.assertIsNone(lock.select([hand(0, .11, z=.65), hand(1, .62)], 2, .47))
+        self.assertEqual(lock.select([hand(0, .11, z=1.03), hand(1, .63)], 2, .51), 1)
+        self.assertTrue(lock.reacquired)
+        self.assertFalse(lock.target.matched_owner)
+
+    def test_wrist_does_not_transfer_control_to_remaining_rival(self):
+        lock = self.acquired()
+        lock.keep_owner = True
+        token = lock.target.visual_track
+        self.assertEqual(lock.select([hand(0, .72), hand(1, .41)], 2, .08), 1)
+        self.assertTrue(lock.target.matched_owner)
+        self.assertFalse(lock.target.solo)
+        self.assertIsNone(lock.select([hand(0, .72)], 1, .12))
+        self.assertEqual(lock.state, 'waiting_owner')
+        self.assertIs(lock.target.visual_track, token)
+        self.assertEqual(lock.select([hand(0, .42)], 1, .16), 0)
+        self.assertIs(lock.target.visual_track, token)
+        self.assertTrue(lock.target.solo)
+
+    def test_wrist_holds_when_both_palms_overlap_and_pause_releases_lock(self):
+        lock = self.acquired()
+        lock.keep_owner = True
+        self.assertIsNone(lock.select([hand(0, .40), hand(1, .42)], 2, .08))
+        self.assertTrue(lock.ambiguous_palms)
+        self.assertFalse(lock.allow_bridge)
+        self.assertIsNone(lock.select([hand(0, .75)], 1, .12))
+        lock.keep_owner = False
+        self.assertEqual(lock.select([hand(0, .75)], 1, .16), 0)
+        self.assertTrue(lock.reacquired)
+
+    def test_wrist_rechecks_a_split_at_the_edge_from_fresh_solo_frames(self):
+        def clipped(i, x, side=''):
+            return Palm(i, np.array([x, .553]), .073, side, .49, image_height=480/848)
+
+        lock = PalmIdentity()
+        lock.select([clipped(0, .67, 'Right')], 1, .01)
+        token = lock.target.visual_track
+        lock.keep_owner = True
+        self.assertEqual(lock.select([clipped(0, .675), clipped(1, .736)], 2, .05), 0)
+        for now, x in ((.09, .765), (.13, .778), (.21, .794)):
+            self.assertIsNone(lock.select([clipped(0, x)], 1, now))
+            self.assertIs(lock.target.visual_track, token)
+        self.assertEqual(lock.select([clipped(0, .81, 'Right')], 1, .25), 0)
+        self.assertTrue(lock.reacquired)
+        self.assertIsNot(lock.target.visual_track, token)
+        np.testing.assert_array_equal(lock.velocity, np.zeros(2))
+
+    def test_overlap_updates_provisional_location_but_never_commands_from_it(self):
+        lock = self.acquired()
+        lock.keep_owner = True
+        owner = lock.target
+        for now, x in ((.08, .46), (.12, .52), (.16, .58), (.20, .64)):
+            self.assertIsNone(lock.select([hand(0, x, 'Left'), hand(1, x+.01)], 2, now))
+            self.assertIs(lock.target, owner)
+            self.assertFalse(lock.allow_bridge)
+        self.assertIsNone(lock.select([hand(0, .68)], 1, .24))
+        self.assertIsNone(lock.select([hand(0, .72)], 1, .28))
+        self.assertEqual(lock.select([hand(0, .75)], 1, .32), 0)
+        self.assertTrue(lock.reacquired)
+        self.assertIsNot(lock.target.visual_track, owner.visual_track)
+
+    def test_out_of_range_track_cannot_block_depth_confirmed_return(self):
+        lock = self.acquired()
+        reference = lock.target
+        lock.select([hand(0, .05, 'Left', 1.4)], 1, .10)
+        lock.wrist_reference = (reference, .75)
+        for now in (.14, .18):
+            self.assertEqual(lock.select([hand(0, .05, 'Left', 1.4), hand(1, .60, 'Right', .44)], 2, now), 1)
+            self.assertFalse(lock.target.solo)
+            self.assertEqual(lock.target.matched_owner, now == .18)
+        for side, depth in (('Left', .44), ('Right', .71), ('Right', 0.)):
+            lock.candidates = (hand(0, .05, 'Left', 1.4), hand(1, .60, side, depth))
+            self.assertIsNone(lock._return_in_range())
+
+    def test_reordered_detections_keep_owner_then_switch_on_first_solo_frame(self):
         lock = self.acquired()
         for i in range(10):
             owner = i % 2
             frame = [hand(owner, .405 + .004*i), hand(1-owner, .74)]
             self.assertEqual(lock.select(sorted(frame, key=lambda p: p.index), 2, .06+.02*i), owner)
-        for i in range(8):
-            self.assertIsNone(lock.select([hand(0, .74)], 1, .26+.02*i))
-            self.assertFalse(lock.allow_bridge)
-        self.assertEqual(lock.select([hand(0, .74)], 1, .42), 0)
+        original = lock.target.visual_track
+        self.assertEqual(lock.select([hand(0, .74)], 1, .26), 0)
         self.assertTrue(lock.reacquired)
-        self.assertEqual(lock.select([hand(0, .74)], 1, .44), 0)
+        self.assertIsNone(lock.other)
+        self.assertFalse(lock.allow_bridge)
+        self.assertIsNot(lock.target.visual_track, original)
+        replacement = lock.target.visual_track
+        self.assertEqual(lock.select([hand(0, .74)], 1, .28), 0)
         self.assertFalse(lock.reacquired)
+        self.assertIs(lock.target.visual_track, replacement)
         for i in range(32):
             self.assertIsNone(lock.select([], 0, 1.3+.02*i))
         for i in range(3):
@@ -56,7 +157,7 @@ class PalmIdentityTests(unittest.TestCase):
                 gate.observe(None, None, None, i, t, velocity, fresh=False)
         np.testing.assert_allclose(gate.reference, point)
 
-    def test_border_return_after_depth_dropout_and_distractors(self):
+    def test_border_return_accepts_first_measured_solo_regardless_of_identity(self):
         # The RGB trajectory reaches the top border after the last usable depth.
         # Depth resumes only after the palm has travelled back across the image.
         for case in ('owner', 'wrong_side', 'wrong_edge', 'different_texture', 'two_hands', 'too_late'):
@@ -90,8 +191,10 @@ class PalmIdentityTests(unittest.TestCase):
                         point = np.array([.18, y, .5])
                         accepted = gate.observe(point, p if selected is not None else None, lock.other,
                                                 10 + i, t + .05 * i, np.zeros(3), fresh=True)
-                        self.assertEqual(accepted, case == 'owner' and i == 6)
-                self.assertEqual(gate.resumed, case == 'owner')
+                        self.assertTrue(accepted)
+                        self.assertEqual(gate.resumed, i == 4)
+                        self.assertIs(gate.palm, p)
+                        np.testing.assert_array_equal(gate.reference, point)
 
     def test_radial_reacquisition_requires_corroborating_scale_and_measured_frames(self):
         for case in ('owner', 'unchanged_span', 'new_track', 'centre_depth_conflict'):
@@ -109,7 +212,7 @@ class PalmIdentityTests(unittest.TestCase):
                     self.assertEqual(accepted, case == 'owner' and i == 2)
                 self.assertEqual(gate.resumed, case == 'owner')
 
-    def test_solo_depth_step_rejoins_only_after_three_consistent_measurements(self):
+    def test_solo_depth_step_does_not_wait_for_confirmation_or_repeat_updates(self):
         for dz in (.061, .07, -.07, .095):
             with self.subTest(dz=dz):
                 gate, lock = PalmContinuity(), PalmIdentity()
@@ -122,43 +225,40 @@ class PalmIdentityTests(unittest.TestCase):
                     for tick in range(3):
                         accepted = gate.observe(np.array([0., 0., z]), palm, None,
                                                 i, t, np.zeros(3), fresh=True)
-                        self.assertEqual(accepted, i < 6 or i >= 8)
-                        self.assertEqual(gate.resumed, i == 8 and tick == 0)
-                        self.assertEqual(gate.permits_pinch(palm, fresh=True, rejected=not accepted), accepted)
+                        self.assertTrue(accepted)
+                        self.assertEqual(gate.reference[2], z)
+                        self.assertFalse(gate.blocked or gate.holding)
+                        if tick:
+                            self.assertFalse(gate.resumed or gate.solo_acquired)
+                        self.assertTrue(gate.permits_pinch(palm, fresh=True, rejected=False))
 
-    def test_medium_depth_step_cannot_reacquire_unverified_palm(self):
-        for case in ('side', 'same_span', 'texture', 'centre', 'other', 'broken', 'ambiguous',
-                     'inferred', 'alternating', 'interrupted'):
+    def test_single_measured_palm_does_not_need_previous_appearance_or_scale(self):
+        for case in ('side', 'same_span', 'texture', 'interior_depth', 'broken', 'inferred', 'alternating'):
             with self.subTest(case=case):
                 gate, lock = PalmContinuity(), PalmIdentity()
-                for i in range(18):
-                    test = i >= 5
-                    z = .35 if not test else .28 if case == 'alternating' and i % 2 else .42
+                for i in range(12):
+                    z = .35 if i < 5 else .28 if case == 'alternating' and i % 2 else .42
                     palm = hand(0, .5, z=z)
                     palm.span = .06 / (.35 if case == 'same_span' else z)
-                    if case == 'texture':
-                        palm.texture = np.array([0., 1.]) if test else np.array([1., 0.])
-                    if test:
+                    palm.texture = np.array([0., 1.]) if i >= 5 and case == 'texture' else np.array([1., 0.])
+                    if i >= 5:
                         if case == 'side':
                             palm.side = 'Left'
                         if case == 'inferred':
                             palm.side = ''
-                        if case == 'centre':
-                            palm.depth = .35
+                        if case == 'interior_depth':
+                            palm.depth = 0.
                     t = i * .04
-                    lock.select([palm], 1, t)
-                    if test and case == 'broken':
+                    self.assertEqual(lock.select([palm], 1, t), 0)
+                    if i >= 5 and case == 'broken':
                         palm.visual_track = object()
-                    other = hand(1, .8) if test and case == 'other' else None
-                    pair = (palm, hand(1, .51)) if case == 'ambiguous' and i == 5 else ()
-                    fresh = not (test and case == 'interrupted' and i % 3 == 1)
-                    accepted = gate.observe(np.array([0., 0., z]), palm, other, i, t, np.zeros(3),
-                                            fresh=fresh, ambiguous_palms=pair)
-                    self.assertEqual(accepted, not test)
-                    if test:
-                        self.assertFalse(gate.permits_pinch(palm, fresh=fresh, rejected=True))
+                    point = np.array([0., 0., z])
+                    self.assertTrue(gate.observe(point, palm, None, i, t, np.zeros(3), fresh=True))
+                    self.assertIs(gate.palm, palm)
+                    self.assertTrue(gate.permits_pinch(palm, fresh=True, rejected=False))
+                    np.testing.assert_array_equal(gate.reference, point)
 
-    def test_short_solo_sweep_gap_can_rejoin_a_turn_but_not_a_substitute(self):
+    def test_short_sweep_gap_switches_to_any_sole_hand_on_the_first_frame(self):
         for case in ('turn', 'recent_pair', 'stationary', 'wrong_way', 'texture', 'different_size'):
             with self.subTest(case=case):
                 gate, lock = PalmContinuity(), PalmIdentity()
@@ -181,8 +281,10 @@ class PalmIdentityTests(unittest.TestCase):
                     self.assertEqual(lock.select([p], 1, t), 0)
                     point = np.r_[(p.xy-[.5,.4])*.65, .4]
                     accepted = gate.observe(point, p, lock.other, 6+k, t, np.zeros(3), fresh=True)
-                    self.assertEqual(accepted, case == 'turn' and k == 2)
-                self.assertEqual(gate.resumed, case == 'turn')
+                    self.assertTrue(accepted)
+                    self.assertEqual(gate.resumed, k == 0)
+                    self.assertIs(gate.palm, p)
+                    self.assertIsNone(gate.recovery_palm)
 
     def test_blocked_track_times_out_even_with_repeated_and_interleaved_gaps(self):
         gate = PalmContinuity()
@@ -229,7 +331,7 @@ class PalmIdentityTests(unittest.TestCase):
             self.assertFalse(gate.permits_pinch(other, fresh=True, rejected=True))
             self.assertIs(gate.palm, owner)
 
-    def test_long_occlusion_rejects_rival_and_recovers_a_displaced_stationary_owner(self):
+    def test_occlusion_and_repeated_switches_do_not_lock_to_previous_side(self):
         lock, gate = PalmIdentity(), PalmContinuity()
         seq = 0
 
@@ -247,18 +349,21 @@ class PalmIdentityTests(unittest.TestCase):
             self.assertTrue(measure(.22, 'Left', .13))
         for _ in range(8):
             self.assertTrue(measure(.22, 'Left', .08))
-        for i in range(150):
-            self.assertFalse(measure(.80 - i * .001, 'Right', .12))
-            self.assertEqual(gate.holding, i >= 5)
-        # A brief wrong-side excursion and an optical-flow frame cannot release it.
-        self.assertFalse(measure(.42, 'Left', .13))
-        self.assertFalse(measure(.42, 'Left', .13, fresh=False))
-        for i in range(3):
-            self.assertEqual(measure(.42, 'Left', .13), i == 2)
+        original = gate.palm
+        self.assertFalse(measure(.80, 'Right', .12, fresh=False))
+        self.assertIs(gate.palm, original)
+        self.assertTrue(measure(.80, 'Right', .12))
+        self.assertTrue(gate.resumed)
+        self.assertFalse(gate.permits_pinch(original, fresh=True, rejected=False))
+        for i in range(1, 150):
+            self.assertTrue(measure(.80 - i * .001, 'Right', .12))
+            self.assertFalse(gate.holding or gate.resumed)
+        self.assertTrue(measure(.42, 'Left', .13))
         self.assertTrue(gate.resumed)
         self.assertFalse(gate.holding)
+        self.assertEqual(gate.owner_side, 'Left')
 
-    def test_solo_texture_return_requires_three_distinct_matches(self):
+    def test_unknown_detection_count_does_not_bypass_texture_confirmation(self):
         gate = PalmContinuity()
         old, new = hand(0, .30), hand(0, .70)
         old.texture = np.array([1., 0.])
@@ -323,20 +428,19 @@ class PalmIdentityTests(unittest.TestCase):
         self.assertFalse(lock.allow_bridge)
         self.assertEqual(lock.select([hand(0,.42)], 1, .62), 0)
 
-    def test_a_gap_or_a_second_hand_interrupts_solo_confirmation(self):
+    def test_new_solo_becomes_the_target_even_when_the_first_hand_comes_back(self):
         lock = self.acquired()
-        pair = [hand(0,.40), hand(1,.62,'Left')]
-        lock.select(pair, 2, .08)
-        for t in (.12, .17, .23):
-            self.assertIsNone(lock.select([pair[1]], 1, t))
-        self.assertEqual(lock.select(pair, 2, .25), 0)
-        for t in (.29, .35, .58, .62):
-            self.assertIsNone(lock.select([pair[1]], 1, t))
-        self.assertIsNone(lock.select([], 1, .66))
+        self.assertEqual(lock.select([hand(0, .40), hand(1, .62, 'Left')], 2, .08), 0)
+        self.assertEqual(lock.select([hand(0, .62, 'Left')], 1, .12), 0)
+        self.assertTrue(lock.reacquired)
+        switched = lock.target.visual_track
+        self.assertEqual(lock.select([hand(0, .40), hand(1, .62, 'Left')], 2, .16), 1)
+        self.assertIs(lock.target.visual_track, switched)
+        self.assertIsNone(lock.select([], 1, .20))
         self.assertEqual(lock.state, 'no_valid_palm')
-        for t in (.70, .77):
-            self.assertIsNone(lock.select([pair[1]], 1, t))
-        self.assertEqual(lock.select([pair[1]], 1, .86), 1)
+        self.assertEqual(lock.select([hand(0, .4)], 1, .24), 0)
+        self.assertIsNone(lock.other)
+        self.assertIsNot(lock.target.visual_track, switched)
 
     def test_two_separated_known_palms_can_relock_without_an_empty_scene(self):
         lock = self.acquired()
@@ -355,7 +459,7 @@ class PalmIdentityTests(unittest.TestCase):
         self.assertTrue(lock.reacquired)
         self.assertFalse(np.any(lock.velocity))
         self.assertEqual(lock.select([hand(0,.71,side='Left',z=.69)], 1, .66), 0)
-        self.assertFalse(lock.reacquired)
+        self.assertTrue(lock.reacquired)
         self.assertEqual(lock.select([], 1, .70), None)
 
     def test_ambiguity_suppresses_bridge_and_pinch(self):

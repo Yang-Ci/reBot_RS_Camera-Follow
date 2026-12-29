@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from robot_follow.configuration.joint_coordinates import require_matching_home
+from robot_follow.control.gravity_sender import GravitySender
 from robot_follow.runtime.resources import RuntimeResources
 
 
@@ -24,6 +26,32 @@ class HomeMotionTests(unittest.TestCase):
         self.arm.worker_stop_event.clear()
         self.arm._control_loop()
         return np.array([motor.send_mit.call_args.args[:2] for motor in self.arm.motors])
+
+    def test_different_starts_use_the_same_absolute_home_then_park_at_zero(self):
+        with patch.dict(sys.modules, {'pinocchio': Mock()}):
+            module = importlib.import_module('rebot_adapter')
+        robot = object.__new__(module.RebotAdapter)
+        robot.io = SimpleNamespace(arm=self.arm, gripper_deg=48.)
+        robot.q_min, robot.q_max = np.full(6, -3.), np.full(6, 3.)
+        goal = np.deg2rad([13.5, 23.86, 19.8, 11.52, .8, .92])
+        saved = {'home_joint_pos': goal.tolist()}
+        fixed = {'joint_offset_rad': [.01, .02, -.03, .04, -.05, .06]}
+        self.arm.control_hz = 20.
+        for start in ([-22., 20., 30., -2., 6., -30.], [35., 40., 56., 30., 0., 18.]):
+            with self.subTest(start=start):
+                self.arm.command_positions[:] = np.deg2rad([*start, 48.])
+                robot.move_to_joints(require_matching_home(saved, fixed), wait=False,
+                                     synchronized_home=True, require_exact_target=True)
+                with patch.object(self.module, 'time', SimpleNamespace(perf_counter=lambda: 0., sleep=lambda _: None)):
+                    for _ in range(200):
+                        sent = self.tick()[:, 0]
+                        if self.arm._home_waypoints is None:
+                            break
+                np.testing.assert_allclose(sent[:6], goal, rtol=0., atol=1e-14)
+                self.assertAlmostEqual(math.degrees(sent[6]), 48.)
+                plan = self.module.ReturnPlan.build(sent, self.arm.config.return_zero,
+                                                    self.arm.control_hz, motor_ids=range(1, 8), thermal=False)
+                np.testing.assert_array_equal(list(plan.samples())[-1][0], np.zeros(7))
 
     def test_home_approach_completes_one_quintic_for_all_axes_within_speed_limit(self):
         with patch.dict(sys.modules, {'pinocchio': Mock()}):
@@ -96,44 +124,47 @@ class HomeMotionTests(unittest.TestCase):
 
     def test_zero_return_uses_independent_arm_and_gripper_clocks_except_on_overheat(self):
         start_deg = [-50.3, 29., 22., .9, -25.9, -1.1, 240.7]
-        for gripper, thermal in ((240.7, False), (5., False), (240.7, True)):
-            with self.subTest(gripper=gripper, thermal=thermal):
+        for gripper, thermal, measured in ((280.67, False, True), (278.65, False, True),
+                                          (5., False, True), (240.7, True, True),
+                                          (280.67, False, False)):
+            with self.subTest(gripper=gripper, thermal=thermal, measured=measured):
                 start_deg[-1] = gripper
                 start = np.deg2rad(start_deg)
-                self.arm.thermal_return_requested = thermal
                 self.arm.control_hz = 20.
-                self.arm.config = replace(self.arm.config, return_zero=replace(
-                    self.arm.config.return_zero, min_time_s=3., max_speed_deg_s=30.,
-                    thermal_max_speed_deg_s=30.))
-                clock = [0.]
-                packets = []
-                def advance(seconds):
-                    clock[0] += seconds
-                def send(positions, **kwargs):
-                    packets.append(np.array(positions))
-                with patch.object(self.module, 'time', SimpleNamespace(
-                        monotonic=lambda: clock[0], perf_counter=lambda: clock[0], sleep=advance)), \
-                        patch.object(self.arm, '_read_positions_rad', return_value=start), \
-                        patch.object(self.arm, '_read_temperatures_once', return_value=[25.] * 7), \
-                        patch.object(self.arm, '_send_mit_positions', side_effect=send):
-                    self.arm._safe_return_to_zero()
-                slope = 1.5 if thermal else 1.875
+                plan = self.module.ReturnPlan.build(start, self.arm.config.return_zero, self.arm.control_hz,
+                                        motor_ids=range(1, 8), thermal=thermal, measured=measured)
+                packets = [np.array(q) for q, _ in plan.samples()]
+                slope = 1.875
                 arm_time = max(3., slope * 50.3 / 30.)
-                grip_time = max(3., slope * gripper / 30.)
+                grip_speed = 90. if measured and not thermal else 30.
+                grip_time = max(3., slope * gripper / grip_speed)
                 if thermal:
                     arm_time = grip_time = max(arm_time, grip_time)
                 ticks = np.ceil(np.array([arm_time] * 6 + [grip_time]) * self.arm.control_hz)
                 u = np.minimum(np.arange(1, max(ticks) + 1)[:, None] / ticks, 1.)
-                progress = u**2 * (3 - 2*u) if thermal else u**3 * (10 - 15*u + 6*u**2)
-                np.testing.assert_allclose(packets[:-1], start * (1 - progress), atol=1e-12)
+                progress = u**3 * (10 - 15*u + 6*u**2)
+                np.testing.assert_allclose(packets, start * (1 - progress), atol=1e-12)
                 np.testing.assert_array_equal(packets[-1], np.zeros(7))
-                peak_speed = np.max(np.abs(np.diff(np.rad2deg([start, *packets]), axis=0))) * self.arm.control_hz
-                self.assertLessEqual(peak_speed, 30.)
+                peak = np.max(np.abs(np.diff(np.rad2deg([start, *packets]), axis=0)), axis=0) * self.arm.control_hz
+                self.assertLessEqual(peak[:6].max(), 30.)
+                self.assertLessEqual(peak[6], grip_speed)
+                self.assertEqual(len(packets), max(ticks))
+
+    def test_invalid_gripper_return_speed_fails_before_motor_start(self):
+        for speed in (True, 0, -1, float('nan'), float('inf'), 91, '90'):
+            with self.subTest(speed=speed), self.assertRaises(ValueError):
+                replace(self.arm.config.return_zero, gripper_max_speed_deg_s=speed)
 
     def test_follow_exit_keeps_preload_then_transfers_to_gravity(self):
+        self.check_supported_exit(stale=False)
+
+    def test_follow_exit_fades_support_after_a_stale_joint_reply(self):
+        self.check_supported_exit(stale=True)
+
+    def check_supported_exit(self, *, stale):
         with patch.dict(sys.modules, {'pinocchio': Mock()}):
-            adapter_class = importlib.import_module('rebot_adapter').RebotAdapter
-        robot = object.__new__(adapter_class)
+            adapter = importlib.import_module('rebot_adapter')
+        robot = object.__new__(adapter.RebotAdapter)
         robot.io = SimpleNamespace(arm=self.arm, gripper_deg=0.,
                                    send_joint_positions_deg=self.arm.set_joint_angles)
         robot.joint_names = list(range(6))
@@ -145,21 +176,51 @@ class HomeMotionTests(unittest.TestCase):
         self.arm.command_positions[:] = held
         self.arm.controller = bridge = Mock()
         motors = self.arm.motors.copy()
-        for motor, angle in zip(motors, actual):
+        # All participants use one clock. Host scheduling must not turn the
+        # nominal case into the >40 ms cache-expiry case.
+        elapsed = 0.
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if elapsed > 5.:
+                raise RuntimeError('simulated stop did not finish')
+        clock = SimpleNamespace(monotonic=lambda: elapsed, perf_counter=lambda: elapsed,
+                                time=lambda: elapsed, sleep=advance)
+        def snapshot(motor, index, angle):
+            seq = motor.send_mit.call_count
+            position = motor.send_mit.call_args.args[0] if seq else angle
+            age = .045 if stale and index == 2 and .85 <= elapsed < .86 else 0.
+            return SimpleNamespace(
+                state=SimpleNamespace(pos=position, vel=0., status_code=2, can_id=index,
+                                      arbitration_id=0, t_mos=35., fault_code=0),
+                feedback_age_s=age, feedback_sequence=seq)
+        for i, (motor, angle) in enumerate(zip(motors, actual), 1):
             motor.robstride_get_param_f32.return_value = angle
-            motor.get_state_snapshot.return_value = SimpleNamespace(
-                state=SimpleNamespace(pos=angle), feedback_age_s=0.)
+            motor.get_state.return_value = SimpleNamespace(fault_code=0, t_mos=35.)
+            motor.get_state_snapshot.side_effect = lambda m=motor, j=i, q=angle: snapshot(m, j, q)
         # Compress the fake trajectory while exercising the full stop worker.
         self.arm.config = replace(self.arm.config, return_zero=replace(
-            self.arm.config.return_zero, min_time_s=.65, max_speed_deg_s=400., settle_time_s=0.))
-        with RuntimeResources() as resources:
+            self.arm.config.return_zero, min_time_s=.65, max_speed_deg_s=400., settle_time_s=.03))
+        with patch.object(self.module, 'time', clock), patch.object(adapter, 'time', clock), \
+                patch('robot_follow.runtime.resources.time', clock), \
+                patch('robot_follow.control.gravity_sender.GravitySender',
+                      lambda arm: GravitySender(arm, clock=clock.monotonic)), \
+                RuntimeResources() as resources:
             resources.robot = robot
         for motor, angle in zip(motors[:6], held):
             first = motor.send_mit.call_args_list[0].args
             self.assertEqual(first[0], angle)
             self.assertEqual(first[1], 0.)
             self.assertEqual(first[4], 0.)
+        support = [0., -8.82, 6.86, 2., 0., 0., 0.]
+        if stale:
+            torques = np.array([abs(c.args[4]) for c in motors[1].send_mit.call_args_list])
+            self.assertAlmostEqual(torques.max(), 8.82)
+            fade = torques[torques.argmax():]
+            self.assertTrue(np.all(np.diff(fade) <= 1e-12))
+            self.assertLessEqual(np.max(-np.diff(fade)), 8.82 / (.5 * self.arm.control_hz) + 1e-10)
         np.testing.assert_allclose([m.send_mit.call_args.args[4] for m in motors],
-                                   [0., -8.82, 6.86, 2., 0., 0., 0.])
+                                   np.zeros(7) if stale else support)
         self.assertTrue(all(abs(m.send_mit.call_args.args[0]) < 1e-12 for m in motors))
+        self.assertTrue(self.arm.normal_return_complete)
         bridge.disable_all.assert_called_once()

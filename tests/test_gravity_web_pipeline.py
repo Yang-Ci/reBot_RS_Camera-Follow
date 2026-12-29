@@ -1,4 +1,5 @@
 """Exercise the managed gravity worker and UDP using only an injected fake robot."""
+import json
 import os
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'web'))
 from robot_process import RobotProcess
+from hand_fixtures import add_calibration
 
 LAUNCHER = '''
 import importlib.util, runpy, sys, types
@@ -27,6 +29,10 @@ runpy.run_path(str(root/'tools/gravity_home.py'),run_name='__main__')
 class GravityWebPipelineTests(unittest.TestCase):
     def test_single_action_captures_stable_pose_returns_and_saves(self):
         with tempfile.TemporaryDirectory() as tmp:
+            # First teaching session on a calibrated arm, no existing HOME or write history.
+            config = Path(tmp) / 'config'
+            config.mkdir()
+            (config / 'joint_offset.json').write_text(json.dumps({'joint_offset_rad': [.02] * 6}))
             project = Path(tmp); python = project / '.venv-arm/bin/python'
             python.parent.mkdir(parents=True); python.touch()
             robot = RobotProcess(project); real_popen = subprocess.Popen
@@ -34,11 +40,11 @@ class GravityWebPipelineTests(unittest.TestCase):
                 "module=types.ModuleType('rebot_adapter'); module.RebotAdapter=fake.FakeRobot",
                 "class CompletedRobot(fake.FakeRobot):\n"
                 "    def __init__(self):\n"
-                "        super().__init__(); self.stop=lambda: print('Zero sent and hold complete', flush=True)\n"
+                "        super().__init__(); self.stop=lambda: print('[zero] verified stable\\n[zero] complete disabled', flush=True)\n"
                 "module=types.ModuleType('rebot_adapter'); module.RebotAdapter=CompletedRobot")
             def fake_popen(_args, **kwargs):
                 return real_popen([sys.executable, '-c', completed, str(ROOT)], **kwargs)
-            def validate(name, degrees, *, save):
+            def validate(name, degrees, *, save, calibration_id):
                 return {'id': 'a'*64, 'name': name, 'degrees': degrees} if save else {'valid': True}
             with mock.patch.object(robot, '_other_controller', return_value=False), \
                     mock.patch('robot_process.subprocess.Popen', side_effect=fake_popen), \
@@ -69,6 +75,7 @@ class GravityWebPipelineTests(unittest.TestCase):
 
     def test_managed_fake_teaching_telemetry_and_shutdown(self):
         with tempfile.TemporaryDirectory() as tmp:
+            add_calibration(Path(tmp))
             project = Path(tmp)
             python = project / '.venv-arm/bin/python'
             python.parent.mkdir(parents=True)
@@ -118,6 +125,7 @@ class GravityWebPipelineTests(unittest.TestCase):
             "        return super().get_paced_feedback(event)\n"
             "module=types.ModuleType('rebot_adapter'); module.RebotAdapter=FailingRobot")
         with tempfile.TemporaryDirectory() as tmp:
+            add_calibration(Path(tmp))
             project = Path(tmp); python = project / '.venv-arm/bin/python'
             python.parent.mkdir(parents=True); python.touch()
             robot = RobotProcess(project); real_popen = subprocess.Popen

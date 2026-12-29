@@ -19,9 +19,11 @@ class DepthGate:
 
     def __init__(self, *, desired_depth: float, max_jump: float, max_step: float,
                  freeze_seconds: float, depth_filter: Callable[[float], float],
-                 reuse_last_depth: bool = False, direct_palm_depth: bool = False):
+                 reuse_last_depth: bool = False, direct_palm_depth: bool = False,
+                 palm_margin: float = PALM_SUPPORTED_MARGIN_M):
         self.desired_depth = desired_depth
         self.direct_palm_depth = direct_palm_depth
+        self.palm_margin = palm_margin
         self.max_jump = max_jump
         self.max_step = max_step
         self.freeze_seconds = freeze_seconds
@@ -59,6 +61,9 @@ class DepthGate:
         if not math.isfinite(depth_m):
             depth_m = 0.0
         if track is not None:
+            # The tracker reuses its dictionary. Only consecutive samples in
+            # the current reference window can contribute to a wrist start.
+            track['reference_samples'] = 0
             track['depth_raw_m'] = depth_m
             track['depth_status'] = ('追踪丢失' if track['lost'] != 0 else
                                      '深度样本无效' if depth_m <= 0 else '有效')
@@ -79,7 +84,7 @@ class DepthGate:
         jump = depth_m > 0 and self.reference > 0 and distance > self.max_jump
         samples = self.palm_jump_samples
         measured_jump = (jump and palm_supported and not track.get('bridged', False)
-                         and depth_m <= self.desired_depth + PALM_SUPPORTED_MARGIN_M)
+                         and depth_m <= self.desired_depth + self.palm_margin)
         direct_jump = self.direct_palm_depth and measured_jump
         if measured_jump and not direct_jump and distance <= 2 * self.max_jump:
             if samples and now <= samples[-1][0]:
@@ -101,7 +106,7 @@ class DepthGate:
                 depth_m = 0.0
 
         if self.reference == 0:
-            margin = PALM_SUPPORTED_MARGIN_M if palm_supported else REACQUISITION_DEPTH_MARGIN_M
+            margin = self.palm_margin if palm_supported else REACQUISITION_DEPTH_MARGIN_M
             if depth_m > self.desired_depth + margin:
                 track['depth_status'] = '超出初始距离'
                 depth_m = 0.0
@@ -114,6 +119,7 @@ class DepthGate:
                 self.reacquisition.append(depth_m)
                 if max(self.reacquisition) - min(self.reacquisition) > self.max_jump:
                     self.reacquisition = [depth_m]
+                track['reference_samples'] = len(self.reacquisition)
                 if len(self.reacquisition) == REACQUISITION_FRAMES:
                     depth_m = float(np.median(self.reacquisition))
                     self.reacquisition.clear()

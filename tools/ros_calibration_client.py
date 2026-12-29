@@ -18,13 +18,12 @@ class RosCalibrationArm:
         if not ROS_ENV or not Path(ROS_ENV).is_file():
             raise RuntimeError('ROS 标定模式需要将 REBOT_ROS_ENV 设置为已安装 ROS 工作空间的 setup.bash；普通真机跟随不需要 ROS')
         import pinocchio as pin
-        from rebot_adapter import URDF_PATH, B601_RS_JOINT_NAMES, JOINT_LIMIT_MARGIN
+        from rebot_adapter import URDF_PATH, B601_RS_JOINT_NAMES, current_calibration, model_motor_limits
         self.model = pin.buildModelFromUrdf(URDF_PATH)
         self.data = self.model.createData()
         self.joint_names = B601_RS_JOINT_NAMES
-        ids = [self.model.joints[self.model.getJointId(n)].idx_q for n in self.joint_names]
-        self.q_min = self.model.lowerPositionLimit[ids] + JOINT_LIMIT_MARGIN
-        self.q_max = self.model.upperPositionLimit[ids] - JOINT_LIMIT_MARGIN
+        self.calibration = current_calibration()
+        self.q_min, self.q_max = model_motor_limits(self.model, self.joint_names)
         self.buffer = b''
         env = os.environ.copy()
         env['ROS_LOG_DIR'] = '/tmp/ros_calibration_logs'

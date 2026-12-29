@@ -39,6 +39,7 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
+from itertools import chain
 from typing import Iterator, Sequence
 
 from motorbridge import Controller, Mode
@@ -48,6 +49,8 @@ try:
 except Exception:
     keyboard = None
 
+from .return_motion import ReturnPlan, minimum_jerk
+from .zero_settle import ZeroSettle, check_drive
 from .config import (
     DEFAULT_CONFIG_PATH,
     ControllerConfig,
@@ -139,6 +142,10 @@ class ReBotRSMITController:
 
         self.return_to_zero_requested = True
         self.thermal_return_requested = False
+        self.thermal_return_factory = None
+        self.prepared_return_factory = None
+        self.zero_verified = False
+        self.disable_succeeded = False
         self.emergency_disconnect_requested = False
 
         self._return_trace = deque(maxlen=1024)
@@ -282,6 +289,8 @@ class ReBotRSMITController:
         if self.started:
             return
 
+        self.zero_verified = self.disable_succeeded = False
+        self.thermal_return_requested = self.emergency_disconnect_requested = False
         self.connect()
 
         self.worker_stop_event.clear()
@@ -517,7 +526,7 @@ class ReBotRSMITController:
 
     def _home_samples(self, start, goal, steps):
         for tick in range(1, steps):
-            progress = self._minimum_jerk(tick / steps)
+            progress = minimum_jerk(tick / steps)
             yield [a + (b - a) * progress for a, b in zip(start, goal)]
         yield goal
 
@@ -644,7 +653,10 @@ class ReBotRSMITController:
                         timeout_ms=500,
                     )
 
-                    positions.append(float(position))
+                    position = float(position)
+                    if not math.isfinite(position):
+                        raise ValueError('电机位置无效')
+                    positions.append(position)
 
                 except Exception as error:
                     motor_id = (
@@ -713,6 +725,14 @@ class ReBotRSMITController:
         self.last_temperatures = temperatures
         return temperatures
 
+    @staticmethod
+    def _thermal_event(action: str, motor_id: int, temperature: float) -> None:
+        """Machine-readable edge for the dashboard. No extra CAN transactions."""
+        try:
+            print(f"\n[thermal] {action} J{motor_id} {temperature:.1f}", flush=True)
+        except OSError:
+            pass
+
     def _report_temperature_alerts(
         self,
         temperatures: list[float | None],
@@ -731,6 +751,7 @@ class ReBotRSMITController:
             if temp >= self.temp_alarm_c:
                 if not self._temp_alarm_active[index]:
                     self._temp_alarm_active[index] = True
+                    self._thermal_event("warning", motor_id, temp)
 
                     print(
                         "\n[Temp alarm / 温度报警] "
@@ -742,8 +763,9 @@ class ReBotRSMITController:
                         "机械臂继续运行"
                     )
 
-            elif temp < self.temp_alarm_c - hysteresis:
+            elif self._temp_alarm_active[index] and temp < self.temp_alarm_c - hysteresis:
                 self._temp_alarm_active[index] = False
+                self._thermal_event("clear", motor_id, temp)
 
     def _temperature_loop(self) -> None:
         """Execute the three-level temperature protection. / 执行三级温度保护。"""
@@ -801,6 +823,7 @@ class ReBotRSMITController:
                     emergency=True,
                     wait=False,
                 )
+                self._thermal_event("disconnect", hottest_motor_id, hottest_temp)
                 return
 
             if hottest_temp >= self.temp_return_zero_c:
@@ -825,6 +848,7 @@ class ReBotRSMITController:
                     thermal=True,
                     wait=False,
                 )
+                self._thermal_event("return", hottest_motor_id, hottest_temp)
                 return
 
             self._report_temperature_alerts(temperatures)
@@ -907,16 +931,6 @@ class ReBotRSMITController:
     # Safe stop and return-to-zero / 安全停止与回零
     # -------------------------------------------------------------------------
 
-    @staticmethod
-    def _smoothstep(alpha: float) -> float:
-        alpha = max(0.0, min(1.0, alpha))
-        return alpha * alpha * (3.0 - 2.0 * alpha)
-
-    @staticmethod
-    def _minimum_jerk(alpha: float) -> float:
-        alpha = max(0.0, min(1.0, alpha))
-        return alpha**3 * (10.0 + alpha * (-15.0 + 6.0 * alpha))
-
     def request_stop(
         self,
         *,
@@ -952,6 +966,11 @@ class ReBotRSMITController:
                     daemon=True,
                 )
                 self.shutdown_thread.start()
+            elif emergency:
+                self.emergency_disconnect_requested = True
+                self.abort_return_event.set()
+            elif thermal:
+                self.thermal_return_requested = True
 
         if (
             wait
@@ -1033,9 +1052,16 @@ class ReBotRSMITController:
                 and self.controller is not None
                 and self.motors
             ):
-                self._safe_return_to_zero(position_return_factory)
+                if any(t is not None and t.is_alive()
+                       for t in (self.control_thread, self.telemetry_thread)):
+                    raise RuntimeError('控制或温度线程未退出，取消回零')
+                self.zero_verified = self._safe_return_to_zero(position_return_factory)
+            elif self.emergency_disconnect_requested:
+                print('[zero] abort 紧急停机，跳过回零', flush=True)
 
         except Exception as error:
+            self.last_error = error
+            print(f'[zero] fault 回零未确认，{error}', flush=True)
             print(
                 f"\n[Return-to-zero error / 回零错误] {error}"
             )
@@ -1045,253 +1071,261 @@ class ReBotRSMITController:
 
             self.started = False
             try:
+                if self.normal_return_complete:
+                    print('[zero] complete 实测零位已确认，失能指令已成功发送', flush=True)
                 for elapsed, phase, cmd, actual in self._return_trace:
-                    print(f"[回零诊断] t={elapsed:.3f}s {phase} J2/J3/J4 指令°={cmd} 反馈°={actual}")
-                print("[Stop / 停止] Safe stop sequence complete / 安全停止流程完成")
+                    print(f"[回零诊断] t={elapsed:.3f}s {phase} J2/J3/J4/J5 指令°={cmd} 反馈°={actual}")
+                print("[Stop / 停止] Shutdown finished / 停机流程结束")
             finally:
                 self._return_trace.clear()
                 self.shutdown_done_event.set()
 
-    def _safe_return_to_zero(self, position_return_factory=None) -> None:
-        """Use minimum jerk for a normal return and the thermal profile on overheat."""
+    @property
+    def normal_return_complete(self):
+        # The SDK acknowledges the disable call, not the physical state of the load.
+        return (self.zero_verified and self.disable_succeeded and self.last_error is None
+                and not self.thermal_return_requested and not self.emergency_disconnect_requested
+                and not self.abort_return_event.is_set())
 
+    def _return_feedback(self, poll):
+        """Supervise all drives while both background workers are stopped."""
+        samples = [motor.get_state_snapshot() for motor in self.motors]
+        temperatures = []
+        for motor, cfg, sample in zip(self.motors, self.config.motors, samples, strict=True):
+            if sample is None or not 0. <= sample.feedback_age_s <= ZeroSettle.MAX_AGE:
+                temperatures.append(None)
+                continue
+            check_drive(sample.state, cfg.motor_id)
+            # MotorBridge's snapshot omits the separate fault register. get_state
+            # reads the same local cache without issuing another CAN request.
+            state = motor.get_state()
+            if state is None:
+                raise RuntimeError(f'J{cfg.motor_id} 无法读取故障状态')
+            if state.fault_code:
+                raise RuntimeError(f'J{cfg.motor_id} 驱动故障 {state.fault_code}')
+            temperatures.append(self._safe_float(sample.state.t_mos))
+
+        def hottest(values):
+            return max(((v, i) for i, v in enumerate(values) if v is not None),
+                       default=(-math.inf, None))
+
+        temp, index = hottest(temperatures)
+        if poll and None in temperatures and temp < self.temp_disconnect_c:
+            fallback = self._read_temperatures_once()
+            # A poll for one missing drive may also reveal a trip on another.
+            for i, (cached, polled) in enumerate(zip(temperatures, fallback, strict=True)):
+                if polled is not None and (cached is None or polled > cached):
+                    temperatures[i] = polled
+            temp, index = hottest(temperatures)
+        if temp >= self.temp_disconnect_c:
+            self.emergency_disconnect_requested = True
+            self._thermal_event("disconnect", self.config.motors[index].motor_id, temp)
+            raise RuntimeError(f'回零时 J{index+1} MOS={temp:.1f}°C，紧急失能')
+        if temp >= self.temp_return_zero_c and not self.thermal_return_requested:
+            self.thermal_return_requested = True
+            self._thermal_event("return", self.config.motors[index].motor_id, temp)
+        if poll:
+            self.last_temperatures = temperatures
+            self._report_temperature_alerts(temperatures)
+            if None in temperatures:
+                raise RuntimeError('回零期间无法确认电机温度')
+        return samples
+
+    def _wait_return_tick(self, last_dispatch, period):
+        if last_dispatch is not None:
+            remaining = last_dispatch + period - time.perf_counter()
+            # A late tick must not be followed by a burst of commands.
+            time.sleep(remaining if remaining > 0. else period)
+        if self.abort_return_event.is_set() or self.emergency_disconnect_requested:
+            print('[zero] abort 已中止回零', flush=True)
+            return False
+        return True
+
+    def _safe_return_to_zero(self, position_return_factory=None) -> bool:
+        """Park at raw motor zero. HOME and FK offsets never enter this path."""
         start_time = time.monotonic()
+        if not self._wait_return_tick(None, 0.):
+            return False
+        if len(self.motors) != self.motor_count:
+            raise RuntimeError('回零电机数量不匹配')
+        if position_return_factory is None:
+            position_return_factory = (self.thermal_return_factory if self.thermal_return_requested
+                                       else self.prepared_return_factory)
 
         def record(phase, commands, *, direct=None):
             # Diagnostics read SDK memory only. Never add a CAN transaction or
             # wait for stdout while the return trajectory is being sent.
             cmd = None
             try:
-                cmd = [round(math.degrees(v), 2) for v in commands[1:4]]
+                cmd = [round(math.degrees(v), 2) for v in commands[1:5]]
                 if direct is None:
-                    samples = [motor.get_state_snapshot() for motor in self.motors[1:4]]
+                    samples = [motor.get_state_snapshot() for motor in self.motors[1:5]]
                     actual = [round(math.degrees(s.state.pos), 2)
                               if s is not None and 0 <= s.feedback_age_s <= 0.04
                               and math.isfinite(s.state.pos) else None for s in samples]
                 else:
-                    actual = [round(math.degrees(v), 2) for v in direct[1:4]]
+                    actual = [round(math.degrees(v), 2) for v in direct[1:5]]
                 self._return_trace.append((time.monotonic() - start_time, phase, cmd, actual))
             except Exception:
                 self._return_trace.append((time.monotonic() - start_time, phase, cmd, None))
 
-        send_return = self._send_mit_positions
+
+        support = None
+        measured = False
+        with self.target_lock:
+            previous = self.command_positions.copy()
         try:
-            start_positions = self._read_positions_rad()
-
+            start = self._read_positions_rad()
+            if len(start) != self.motor_count or not all(map(math.isfinite, start)):
+                raise ValueError('实际关节角无效')
         except Exception as error:
-            print(
-                "[Return-to-zero / 回零] Cannot read actual angles, "
-                f"using current command angles instead: {error}"
-                " / 无法读取实际角度，"
-                f"改用当前发送角度：{error}"
-            )
-
-            with self.target_lock:
-                start_positions = (
-                    self.command_positions.copy()
-                )
-
-            record("切换前（起点回退为指令）", start_positions)
+            print(f'[回零诊断] 无法读取实际角度，使用当前指令角度和保守限速，{error}')
+            start = previous
+            record('切换前（指令）', start)
         else:
-            record("切换前（直接读数）", self.command_positions, direct=start_positions)
-            if (position_return_factory is not None and not self.thermal_return_requested
-                    and (self.control_thread is None or not self.control_thread.is_alive())):
+            measured = True
+            record('切换前（直接读数）', previous, direct=start)
+            if position_return_factory is not None:
                 try:
-                    send_return = position_return_factory(
-                        self.command_positions.copy(), start_positions, start_time)
+                    support = position_return_factory(previous, start, start_time)
                 except Exception as error:
-                    print(f"[回零诊断] 普通退出使用位置回零：{error}")
+                    print(f'[回零诊断] 无法交接重力补偿，使用位置回零，{error}')
 
-        target_positions = [
-            0.0 for _ in self.config.motors
-        ]
+        cfg = self.config.return_zero
+        motor_ids = [motor.motor_id for motor in self.config.motors]
+        plan = ReturnPlan.build(start, cfg, self.control_hz, motor_ids=motor_ids,
+                                thermal=self.thermal_return_requested, measured=measured,
+                                handoff=None if support is None else support.handoff_position)
+        period = 1. / self.control_hz
+        print(f'[回零规划] 支撑交接 {plan.handoff_steps * period:.2f} 秒，'
+              f'运动 {plan.motion_steps * period:.2f} 秒，机械臂 {plan.speed_deg_s:g}°/s，'
+              f'夹爪 {plan.gripper_speed_deg_s:g}°/s', flush=True)
 
-        return_zero_config = self.config.return_zero
-
-        speed_deg_s = (
-            return_zero_config.thermal_max_speed_deg_s
-            if self.thermal_return_requested
-            else return_zero_config.max_speed_deg_s
-        )
-
-        # Keep the thermal trajectory and duration. Normal minimum-jerk
-        # returns have peak slope 15/8 at the midpoint.
-        profile = self._smoothstep if self.thermal_return_requested else self._minimum_jerk
-        peak_slope = 1.5 if self.thermal_return_requested else 1.875
-        required_times = [
-            (
-                peak_slope
-                * abs(math.degrees(position))
-                / speed_deg_s
-            )
-            for position in start_positions
-        ]
-
-        duration_s = max(
-            return_zero_config.min_time_s,
-            *required_times,
-        )
-
-        steps = max(
-            2,
-            math.ceil(duration_s * self.control_hz),
-        )
-        arm_steps = gripper_steps = steps
-        if not self.thermal_return_requested and len(start_positions) == 7:
-            arm_duration = max(return_zero_config.min_time_s, *required_times[:6])
-            gripper_duration = max(return_zero_config.min_time_s, required_times[6])
-            arm_steps = max(2, math.ceil(arm_duration * self.control_hz))
-            gripper_steps = max(2, math.ceil(gripper_duration * self.control_hz))
-            print(f"[回零规划] 六轴 {arm_duration:.2f} 秒，夹爪 {gripper_duration:.2f} 秒，同时开始")
-
-        print(
-            "[Return-to-zero / 回零] Slowly returning to zero: "
-            f"estimated {duration_s:.1f} s, "
-            f"peak speed no more than {speed_deg_s:.1f}°/s"
-            " / 正在缓慢回零："
-            f"预计 {duration_s:.1f} 秒，"
-            f"峰值速度不超过 {speed_deg_s:.1f}°/s"
-        )
-        print(
-            "[Return-to-zero / 回零] Press Ctrl+C again to abort immediately"
-            " / 再次按 Ctrl+C 可立即中止回零"
-        )
-
-        period = 1.0 / self.control_hz
-        next_tick = time.perf_counter()
-        last_thermal_check = -float("inf")
-
-        completed = True
-        next_sample = start_time
-
-        for step_index in range(1, steps + 1):
-            if self.abort_return_event.is_set():
-                print(
-                    "\n[Return-to-zero / 回零] Return-to-zero aborted by user"
-                    " / 用户中止回零"
-                )
-                completed = False
-                break
-
+        timeout = self._IO_LOCK_SHUTDOWN_TIMEOUT_S
+        next_check = next_sample = start_time
+        last_dispatch = None
+        longest_gap = 0.
+        zero = [0.] * self.motor_count
+        last_reply = [time.monotonic()] * self.motor_count
+        sequence = [None] * self.motor_count
+        for commands, weight in chain(plan.samples(), [(zero, 1.)]):
+            if not self._wait_return_tick(last_dispatch, period):
+                return False
             now = time.monotonic()
-
-            # Keep checking the emergency disconnect threshold during a thermal return-to-zero.
-            # 高温回零过程中继续检查紧急断开阈值。
-            if (
-                self.thermal_return_requested
-                and now - last_thermal_check
-                >= 1.0 / self.telemetry_hz
-            ):
-                last_thermal_check = now
-
-                temperatures = (
-                    self._read_temperatures_once()
-                )
-
-                valid_temperatures = [
-                    (index, temp)
-                    for index, temp
-                    in enumerate(temperatures)
-                    if temp is not None
-                ]
-
-                if valid_temperatures:
-                    hottest_index, hottest_temp = max(
-                        valid_temperatures,
-                        key=lambda item: item[1],
-                    )
-
-                    if (
-                        hottest_temp
-                        >= self.temp_disconnect_c
-                    ):
-                        motor_id = self.config.motors[
-                            hottest_index
-                        ].motor_id
-
-                        print(
-                            "\n[Emergency disconnect / 紧急断开] During return-to-zero "
-                            f"motor {motor_id} MOS="
-                            f"{hottest_temp:.1f}°C, "
-                            "aborting return-to-zero immediately / "
-                            "回零过程中 "
-                            f"电机 {motor_id} MOS="
-                            f"{hottest_temp:.1f}°C，"
-                            "立即中止回零"
-                        )
-                        completed = False
-                        break
-
-            # Both profiles clamp at their endpoint. Keep sending zero to the
-            # group that finishes first while the other finishes its return.
-            arm_remaining = 1.0 - profile(step_index / arm_steps)
-            commands = [start * arm_remaining for start in start_positions]
-            if gripper_steps != arm_steps:
-                commands[6] = start_positions[6] * (1.0 - profile(step_index / gripper_steps))
-
-            try:
-                sent_positions = send_return(
-                    commands,
-                    lock_timeout=self._IO_LOCK_SHUTDOWN_TIMEOUT_S,
-                )
-            except TimeoutError as error:
-                print(
-                    "\n[Return-to-zero / 回零] I/O lock timeout, "
-                    f"aborting return-to-zero: {error}"
-                    " / I/O 锁超时，"
-                    f"中止回零：{error}"
-                )
-                completed = False
-                break
-
-            with self.target_lock:
-                self.command_positions[:] = commands
-                self.target_positions[:] = commands
-
-            if now >= next_sample:
-                record("回零途中", commands if sent_positions is None else sent_positions)
-                next_sample = now + 0.05
-            next_tick += period
-            sleep_time = next_tick - time.perf_counter()
-
-            if sleep_time > 0:
-                time.sleep(sleep_time)
+            samples = self._return_feedback(now >= next_check)
+            if now >= next_check:
+                next_check = now + 1. / self.telemetry_hz
+            for i, sample in enumerate(samples):
+                if sample is not None and 0. <= sample.feedback_age_s <= ZeroSettle.MAX_AGE:
+                    if sequence[i] is not None and sample.feedback_sequence < sequence[i]:
+                        raise RuntimeError(f'J{motor_ids[i]} 回零反馈序号回退')
+                    if sequence[i] != sample.feedback_sequence and math.isfinite(sample.state.pos):
+                        sequence[i] = sample.feedback_sequence
+                        last_reply[i] = now - sample.feedback_age_s
+                if now - last_reply[i] > ZeroSettle.LOSS_TIMEOUT:
+                    raise RuntimeError(f'J{motor_ids[i]} 回零反馈超过 100 ms 未更新')
+            if self.thermal_return_requested:
+                # A thermal trip during a fast J7 return must also slow the
+                # remaining samples. Never advance the plan to catch up.
+                speed = min(cfg.thermal_max_speed_deg_s, cfg.max_speed_deg_s)
+                slowed = max(plan.speed_deg_s, plan.gripper_speed_deg_s) / speed / self.control_hz
+                if slowed > period and last_dispatch is not None:
+                    time.sleep(slowed - period)
+                period = max(period, slowed)
+            if not self._wait_return_tick(None, 0.):
+                return False
+            dispatched = time.perf_counter()
+            if last_dispatch is not None:
+                longest_gap = max(longest_gap, dispatched - last_dispatch)
+            last_dispatch = dispatched
+            if support is None:
+                sent = self._send_mit_positions(commands, lock_timeout=timeout)
             else:
-                # A delayed tick must not trigger a burst of catch-up packets.
-                next_tick = time.perf_counter()
-
-        if completed:
-            try:
-                send_return(
-                    target_positions,
-                    lock_timeout=self._IO_LOCK_SHUTDOWN_TIMEOUT_S,
-                )
-            except TimeoutError as error:
-                print(
-                    "\n[Return-to-zero / 回零] I/O lock timeout at final zero: "
-                    f"{error}"
-                    " / 发送最终零点时 I/O 锁超时："
-                    f"{error}"
-                )
-                completed = False
-
-        if completed:
+                sent = support.send_return(commands, weight=weight, lock_timeout=timeout)
+            actual_command = commands if sent is None else sent
             with self.target_lock:
-                self.command_positions[:] = target_positions
-                self.target_positions[:] = target_positions
+                self.command_positions[:] = actual_command
+                self.target_positions[:] = actual_command
+            if now >= next_sample:
+                record('支撑交接' if weight < 1. else '回零途中', actual_command)
+                next_sample = now + .02
 
-            record("最后零位指令", target_positions)
-            time.sleep(
-                self.config.return_zero.settle_time_s
-            )
+        record('最后零位指令', zero)
+        try:
+            return self._verify_zero(motor_ids, support, record, last_dispatch)
+        finally:
+            print(f'[回零诊断] 运动段最长发包间隔 {longest_gap * 1000:.2f} ms')
+            if support is not None and support.return_fallback is not None:
+                print(f'[回零诊断] 补偿已渐退为位置控制，{support.return_warning}')
 
-            record("准备失能", target_positions)
-            print(
-                "[Return-to-zero / 回零] Zero sent and hold complete, "
-                "ready to disable / "
-                "已发送零点并完成保持，"
-                "准备失能"
-            )
+    def _verify_zero(self, motor_ids, support, record, last_dispatch):
+        cfg = self.config.return_zero
+        zero = [0.] * self.motor_count
+        started = time.monotonic()
+        arm = ZeroSettle(cfg, started, motor_ids[:6])
+        grip = ZeroSettle(cfg, started, motor_ids[6:]) if len(motor_ids) > 6 else None
+        period = 1. / self.control_hz
+        timeout = self._IO_LOCK_SHUTDOWN_TIMEOUT_S
+        send_hold = support.zero_holder() if support is not None else None
+        next_record = next_check = started
+        next_progress = started + .25
+        protecting = False
+        grip_error = None
+        print(f'[zero] checking 正在确认 {self.motor_count} 个电机的实测零位', flush=True)
+        while self._wait_return_tick(last_dispatch, period):
+            now = time.monotonic()
+            if now <= started:
+                raise RuntimeError('回零确认时钟无效')
+            samples = self._return_feedback(now >= next_check)
+            if now >= next_check:
+                next_check = now + 1. / self.telemetry_hz
+            if not self._wait_return_tick(None, 0.):
+                return False
+            timed_out = now - started >= cfg.zero_timeout_s
+            arm_ok = arm.observe(samples[:6], now, allow_residual=(
+                timed_out and not self.thermal_return_requested))
+            grip_ok = grip is None or grip.observe(samples[6:], now)
+            if now >= next_record:
+                record('零位确认', zero)
+                next_record = now + (.25 if protecting else .02)
+            if timed_out and self.thermal_return_requested:
+                raise RuntimeError('高温回零未及时确认，执行保护失能')
+            if timed_out and grip and grip.new_frame and not grip_ok and not grip_error:
+                # A blocked gripper must neither keep closing nor release an
+                # unsettled arm. Hold J7 at its measured angle until J1–J6 settle.
+                grip_error = f'夹爪未稳定到达零位，{grip.reason}'
+                zero[6] = math.radians(grip.angles[0])
+                with self.target_lock:
+                    self.command_positions[6] = self.target_positions[6] = zero[6]
+                print(f'[zero] fault {grip_error}，停止夹爪回零，等待机械臂稳定', flush=True)
+            if arm_ok and grip_error:
+                print(f'[zero] fault {grip_error}，机械臂已稳定，执行保护失能', flush=True)
+                return False
+            if arm_ok and grip_ok:
+                angles = arm.angles + (grip.angles if grip else [])
+                details = f'连续稳定 {cfg.settle_time_s:.2f} 秒，实测角度 {[round(v, 3) for v in angles]}°'
+                if arm.residual:
+                    print(f'[zero] residual {details}，仍有残差，保护失能，未判定成功', flush=True)
+                    return False
+                print(f'[zero] verified {details}', flush=True)
+                return True
+            reason = arm.reason if not arm_ok else grip.reason
+            if timed_out:
+                if not protecting:
+                    protecting = True
+                    print(f'[zero] protecting {reason}，仍带电，停止修正并自动复查。'
+                          '请避开运动范围并检查设备和急停。', flush=True)
+            elif now >= next_progress:
+                print(f'[zero] checking 正在确认 {now - started:.1f} 秒 / '
+                      f'{cfg.zero_timeout_s:g} 秒 · {reason}', flush=True)
+                next_progress = now + .25
+
+            last_dispatch = time.perf_counter()
+            if send_hold is None:
+                self._send_mit_positions(zero, lock_timeout=timeout)
+            else:
+                send_hold(arm, protecting, timeout, gripper=zero[6])
+        return False
 
     # -------------------------------------------------------------------------
     # Resource cleanup / 资源清理
@@ -1309,11 +1343,14 @@ class ReBotRSMITController:
             if acquired:
                 try:
                     self.controller.disable_all()
+                    self.disable_succeeded = True
                     print(
                         "[Disable / 失能] All motors disabled / "
                         "所有电机已失能"
                     )
                 except Exception as error:
+                    self.last_error = error
+                    print('[zero] fault 失能指令失败，请检查硬件急停', flush=True)
                     print(
                         f"[Disable / 失能] disable_all failed: {error}"
                         f" / disable_all 失败：{error}"
@@ -1321,6 +1358,8 @@ class ReBotRSMITController:
                 finally:
                     self.io_lock.release()
             else:
+                self.last_error = TimeoutError('失能时 I/O 锁超时')
+                print('[zero] fault 无法发送失能指令，请检查硬件急停', flush=True)
                 print(
                     "[Disable / 失能] io_lock unavailable "
                     "(communication may be stuck), "

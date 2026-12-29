@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Offline tests for camera identity and calibration provenance."""
-import json
 import sys
 import types
 import unittest
@@ -14,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 sys.modules['pynput'] = types.SimpleNamespace(keyboard=types.SimpleNamespace())
 from palm_follow_grasp import (verify_orbbec_camera, load_camera_follow_cfg,
                                validate_follow_cfg, apply_stationary_joint_hold)
+from robot_follow.configuration.joint_coordinates import load_joint_config
 
 
 class Gemini336Tests(unittest.TestCase):
@@ -25,7 +25,7 @@ class Gemini336Tests(unittest.TestCase):
                             'image_stream': 'color', 'image_size': [640, 480],
                             'camera_matrix': self.camera.camera_matrix.tolist(),
                             'dist_coeffs': self.camera.dist_coeffs.tolist(),
-                            'joint_offset_rad': json.loads((ROOT/'config/joint_offset.json').read_text())['joint_offset_rad']}
+                            'joint_offset_rad': load_joint_config(ROOT)['joint_offset_rad']}
 
     def test_reject_other_camera_and_old_calibration(self):
         with self.assertRaises(ValueError):
@@ -36,9 +36,11 @@ class Gemini336Tests(unittest.TestCase):
 
     def test_only_matching_336_calibration_is_accepted(self):
         verify_orbbec_camera(self.camera, 'gemini336', self.calibration, require_calibration=True)
+        different = self.calibration['joint_offset_rad'].copy()
+        different[1] += .01
         for key, bad in [('camera_serial', 'other'), ('image_stream', 'infrared'),
                          ('image_size', [1280, 720]), ('camera_matrix', np.zeros((3,3)).tolist()),
-                         ('dist_coeffs', [0]*5), ('joint_offset_rad', [0]*6)]:
+                         ('dist_coeffs', [0]*5), ('joint_offset_rad', different)]:
             data = dict(self.calibration); data[key] = bad
             with self.subTest(key=key), self.assertRaises(ValueError):
                 verify_orbbec_camera(self.camera, 'gemini336', data, require_calibration=True)
@@ -60,17 +62,17 @@ class Gemini336Tests(unittest.TestCase):
         self.assertTrue(tuned['follow']['stationary_joint_hold'])
         self.assertFalse(base['follow']['stationary_joint_hold'])
 
-    def test_305_enables_only_joint_hold_beyond_its_existing_motion_defaults(self):
+    def test_305_continuous_follow_preserves_motion_and_workspace_defaults(self):
         config_dir = str(ROOT / 'config')
         base = load_camera_follow_cfg('gemini2', None, config_dir)
         tuned = load_camera_follow_cfg('gemini305', None, config_dir)
         self.assertEqual([tuned['follow'][k] for k in ('gain', 'gain_x', 'max_vel', 'hybrid_max_frames')],
                          [2.1, 2.1, .40, 30])
-        self.assertTrue(tuned['follow']['stationary_joint_hold'])
+        self.assertFalse(tuned['follow']['stationary_joint_hold'])
         self.assertFalse(base['follow']['stationary_joint_hold'])
         for key in ('kf_q', 'kf_r_xy', 'kf_r_z', 'kf_lead_ms', 'kf_lead_max_ms', 'vel_feedforward'):
             self.assertEqual(tuned['follow'][key], base['follow'][key])
-        self.assertEqual(tuned['workspace'], {**base['workspace'], 'min': [-.40, -.12, .03]})
+        self.assertEqual(tuned['workspace'], {**base['workspace'], 'min': [-.40, -.42, .03]})
         explicit = load_camera_follow_cfg('gemini305', str(ROOT / 'config/follow.yaml'), config_dir)
         self.assertFalse(explicit['follow']['stationary_joint_hold'])
         self.assertEqual(explicit['workspace'], base['workspace'])

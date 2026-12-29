@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only local dashboard. Never opens CAN or writes robot commands."""
+"""Local hand dashboard. Only the managed child process opens CAN."""
 import io
 import json
 import os
@@ -13,8 +13,12 @@ from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT.parent
+sys.path.insert(0, str(PROJECT))
 sys.path.insert(0, str(ROOT))
-from robot_process import RobotProcess, speed_presets, validate_motion_settings
+from robot_follow.configuration.joint_limits import urdf_motor_limits, finite_vector
+from robot_follow.configuration.joint_coordinates import model_reference, load_joint_config, require_matching_home
+from robot_process import (D435I_DEFAULT_CM, D435I_DISTANCES_CM, RobotProcess,
+                           speed_presets, validate_motion_settings)
 from telemetry import read_latest_state, state_from_row
 
 def installed_revision():
@@ -44,17 +48,30 @@ def homes_response():
     for profile in profiles:
         profile['model_joints'] = home_preview(profile['degrees'])
     default = None
+    zero = {'model_joints': home_preview([0.] * 6), 'error': ''}
+    try:
+        calibration = load_joint_config(PROJECT)
+        zero.update(model_reference(calibration))
+        lower, upper = urdf_motor_limits(PROJECT, calibration)
+        zero['j6_limits_deg'] = [math.degrees(lower[5]), math.degrees(upper[5])]
+        zero['j6_limit_source'] = 'measured' if 'j6_travel' in calibration else 'urdf'
+    except ValueError as exc:
+        zero['error'] = str(exc)
     try:
         data = json.loads((PROJECT / 'config/home_pose.json').read_text(encoding='utf-8'))
         radians = data['home_joint_pos']
-        if isinstance(radians, list) and len(radians) == 6:
+        if finite_vector(radians, 6):
             degrees = [math.degrees(value) for value in radians]
-            model = home_preview(degrees)
-            if model is not None:
-                default = {'name': '项目默认 HOME', 'degrees': degrees, 'model_joints': model}
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            default = {'name': '本机 HOME', 'degrees': degrees,
+                       'model_joints': home_preview(degrees), 'error': zero['error']}
+            if not zero['error']:
+                try:
+                    require_matching_home(data, calibration)
+                except ValueError as exc:
+                    default['error'] = str(exc)
+    except (OSError, ValueError, TypeError, KeyError):
         pass
-    return {'profiles': profiles, 'default': default}
+    return {'profiles': profiles, 'default': default, 'zero': zero}
 
 
 def latest_state():
@@ -152,6 +169,8 @@ class Handler(SimpleHTTPRequestHandler):
                     kwargs['camera'] = body['camera']
                 if 'fps' in body:
                     kwargs['fps'] = body['fps']
+                if 'distance_cm' in body:
+                    kwargs['distance_cm'] = body['distance_cm']
                 if 'stationary_joint_hold' in body:
                     kwargs['stationary_joint_hold'] = body['stationary_joint_hold']
                 if 'home_profile' in body:
@@ -164,13 +183,15 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError('请先确认工作区、安全支撑与硬件急停')
                 result = controller.start_gravity()
             elif path == '/api/home/save':
-                result = controller.save_home(body.get('name'), body.get('degrees'))
+                result = controller.save_home(body.get('name'), body.get('degrees'), body.get('calibration_id'))
             elif path == '/api/home/gravity-save':
                 result = controller.save_gravity_home(body.get('name'), body.get('replace', False))
             elif path == '/api/camera/start':
                 result = controller.preview_start(body.get('serial'))
             elif path == '/api/camera/stop':
                 result = controller.preview_stop()
+            elif path == '/api/robot/webcam-heartbeat':
+                result = controller.webcam_heartbeat()
             elif path == '/api/robot/follow':
                 result = controller.follow(body.get('enabled'))
             elif path == '/api/robot/shutdown':
@@ -189,7 +210,11 @@ class Handler(SimpleHTTPRequestHandler):
         if urlparse(self.path).path == '/api/robot/presets':
             try:
                 return self.send_json(200, {'revision': installed_revision(), 'presets': speed_presets(PROJECT),
-                                            'gemini305': speed_presets(PROJECT, 'gemini305')})
+                                            'gemini305': speed_presets(PROJECT, 'gemini305'),
+                                            'd435i': speed_presets(PROJECT, 'd435i'),
+                                            'd435i_distance': {'default_cm': D435I_DEFAULT_CM,
+                                                               'choices_cm': D435I_DISTANCES_CM},
+                                            'webcam': speed_presets(PROJECT, 'webcam')})
             except Exception as exc:
                 return self.send_json(503, {'error': f'无法读取速度配置: {exc}'})
         if urlparse(self.path).path == '/api/cameras':

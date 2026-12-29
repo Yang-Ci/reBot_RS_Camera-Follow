@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """D435i RGB and depth camera, with depth aligned to the color stream."""
+import time
+
 import numpy as np
 import cv2
 
@@ -69,15 +71,21 @@ class RealSenseCamera:
             self.camera_matrix = np.array([[intr.fx, 0, intr.ppx],
                                            [0, intr.fy, intr.ppy],
                                            [0, 0, 1]], dtype=np.float64)
-            # D435i color streams normally use Brown-Conrady coefficients.
-            if intr.model not in (rs.distortion.none, rs.distortion.brown_conrady,
-                                  rs.distortion.modified_brown_conrady):
+            # Some D435i RGB profiles report inverse Brown-Conrady. Only five
+            # exact zeros make that model equivalent to an OpenCV pinhole camera.
+            zeros = np.zeros(5, dtype=np.float64)
+            if intr.model == rs.distortion.none or (
+                    intr.model == rs.distortion.inverse_brown_conrady
+                    and np.array_equal(intr.coeffs, zeros)):
+                self.dist_coeffs = zeros
+            elif intr.model in (rs.distortion.brown_conrady, rs.distortion.modified_brown_conrady):
+                self.dist_coeffs = np.array(intr.coeffs, dtype=np.float64)
+            else:
                 raise RuntimeError(f"不支持的彩色畸变模型: {intr.model}")
-            self.dist_coeffs = np.array(intr.coeffs if intr.model != rs.distortion.none
-                                        else [0.] * 5, dtype=np.float64)
             self.depth_scale = device.first_depth_sensor().get_depth_scale()
             self.align = rs.align(self.image_stream)
             self.dropped_frames = 0
+            self._last_image_number = -1
             self._last_frame_timestamp_s = None
             self._timestamp_source = ""
             if color_exposure_ms > 0 and not self.has_color:
@@ -106,20 +114,36 @@ class RealSenseCamera:
 
     def get_frames(self, latest_only=True):
         try:
-            frames = self.pipeline.wait_for_frames(1000)
-            if latest_only:
-                while True:
-                    newer = self.pipeline.poll_for_frames()
-                    if not newer:
-                        break
-                    frames = newer
-                    self.dropped_frames += 1
+            # A new depth frame can be paired with an already processed RGB
+            # exposure. It must not refresh the watchdog or confirm a gesture.
+            deadline = time.monotonic() + 1.
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.:
+                    return None, None, None
+                frames = self.pipeline.wait_for_frames(max(1, int(remaining * 1000)))
+                if latest_only:
+                    while True:
+                        newer = self.pipeline.poll_for_frames()
+                        if not newer:
+                            break
+                        frames = newer
+                        self.dropped_frames += 1
+                image_frame = (frames.get_color_frame() if self.has_color
+                               else frames.get_infrared_frame(1))
+                if not image_frame:
+                    return None, None, None
+                number = image_frame.get_frame_number()
+                if not latest_only or number > self._last_image_number:
+                    break
+                self.dropped_frames += 1
             frames = self.align.process(frames)
             color = (frames.get_color_frame() if self.has_color
                      else frames.get_infrared_frame(1))
             depth = frames.get_depth_frame()
             if not color or not depth:
                 return None, None, None
+            self._last_image_number = number
             self._last_frame_timestamp_s = color.get_timestamp() * 0.001
             self._timestamp_source = str(color.get_frame_timestamp_domain())
             image = np.asanyarray(color.get_data()).copy()

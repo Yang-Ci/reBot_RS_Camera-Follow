@@ -1,5 +1,6 @@
-"""Keep a Gemini 305 EKF track tied to its last measured palm across jumps."""
+"""Accept a single measured Gemini 305 palm immediately. Resolve identity only in multi-hand scenes."""
 from collections import deque
+from dataclasses import replace
 
 import numpy as np
 
@@ -12,14 +13,19 @@ class PalmContinuity:
     def __init__(self):
         self.history = deque(maxlen=24)
         self.recent_sizes = deque(maxlen=48)
-        self.solo_samples = deque(maxlen=3)
+        self.owner_views = deque(maxlen=48)
+        self.return_samples = deque(maxlen=3)
         self.reset()
 
     def reset(self):
+        self.return_samples.clear()
+        self.pair_overlap = False
+        self.solo_acquired = False
+        self.warmup = None
+        self.return_moving = False
         self.history.clear()
-        self.solo_samples.clear()
-        self.image_velocity = self.last_image_step = None
         self.recent_sizes.clear()
+        self.owner_views.clear()
         self.initial_sizes = []
         self.size_side = None
         self.reference = self.palm = self.other = self.paired_other = None
@@ -33,6 +39,7 @@ class PalmContinuity:
         self.identity_conflict = False
         self.conflicting_side = None
         self.lookalikes = ()
+        self.owner_similarity = None
         self.decision = "waiting"
         self.match_count = 0
         self.frame_stamp = None
@@ -41,67 +48,120 @@ class PalmContinuity:
         self.identity_votes = 0
         self.return_track = self.return_origin = self.return_direction = None
 
+    @property
+    def owner_side(self):
+        # A rotation can flip one label just before a dropout. Use the side
+        # established on this RGB track, never one from a previous track.
+        if self.owner_views:
+            return self.owner_views[-1][0].side
+        return self.palm.side if self.palm is not None else ''
+
+    def _opposite_side(self, palm):
+        return bool(palm.side and not palm.inferred_side and self.owner_side
+                    and palm.side != self.owner_side)
+
+    @property
+    def _owner_anchor(self):
+        # Preserve the measured geometry and the detector's original result.
+        if self.owner_views and self.palm.side != self.owner_side:
+            return replace(self.palm, side=self.owner_side)
+        return self.palm
+
+    @property
+    def recovery_palm(self):
+        if not self.blocked:
+            return None
+        # The last view is often edge-on. Give the visual selector a measured
+        # view of typical size for finding the owner beside a tracked rival.
+        if self.rival_track is not None and len(self.owner_views) >= 3:
+            views = sorted(self.owner_views, key=lambda item: item[0].span * item[0].depth)
+            return views[len(views) // 2][0]
+        return self._owner_anchor
+
     def expire_blocked(self, now, timeout):
         # Count elapsed time since an accepted measurement even when intermittent
         # flow/depth gaps keep breaking the consecutive rejection counter.
         if self.blocked and self.stamp is not None and now - self.stamp >= timeout:
             self.holding = True
 
-    def _solo_return(self, palm, point, stamp, same_track):
-        """Confirm a range change or a fast sweep without admitting a stationary substitute."""
-        anchor = self.palm
-        gap = stamp - self.stamp
-        if (anchor is None or palm is None or not anchor.uncontested or not palm.uncontested
-                or self.side_votes < 3 or not palm.side or palm.side != anchor.side
-                or palm.inferred_side or anchor.inferred_side or palm.visual_track is None
-                or not 0 < gap <= .75 or min(anchor.depth, palm.depth) <= 0
-                or abs(palm.depth - point[2]) > .025 or abs(anchor.depth - self.reference[2]) > .025
-                or (anchor.texture is not None and palm.texture is not None
-                    and palm.texture_score(anchor) < .35)):
-            self.solo_samples.clear()
-            return False
-
-        dz = point[2] - self.reference[2]
-        delta = palm.xy - anchor.xy
-        size_ratio = palm.span * point[2] / (anchor.span * self.reference[2])
-        # The ordinary visual match covers <=6 cm and _range_return covers
-        # >=10 cm. In between, require actual inverse change in the RGB span.
-        if same_track:
-            expected = self.reference[2] / point[2] - 1.
-            measured = palm.span / anchor.span - 1.
-            valid = (.06 < abs(dz) < .10 and abs(palm.depth - anchor.depth - dz) <= .02
-                     and .91 <= size_ratio <= 1.09 and .5 <= measured / expected <= 1.5
-                     and np.linalg.norm(delta) <= .10)
-        else:
-            valid = (self.image_velocity is not None and abs(dz) <= .06
-                     and .85 <= size_ratio <= 1.15 and gap <= .40)
-        samples = self.solo_samples
-        if not valid:
+    def _sample_return(self, palm, point, stamp, *, separated=False):
+        """Collect only distinct RGB/depth measurements on one new track."""
+        samples = self.return_samples
+        if (palm is None or not (palm.solo or separated) or palm.visual_track is None
+                or not 0 < palm.depth or not 0 < point[2] or abs(point[2] - palm.depth) > .025):
             samples.clear()
-            return False
+            return
         if samples:
-            previous, last, last_time = samples[-1]
-            if (palm.visual_track is not previous.visual_track or not 0 < stamp - last_time <= .12
-                    or abs(point[2] - last[2]) > .04):
+            previous, last, t = samples[-1]
+            if (palm.solo != previous.solo or palm.visual_track is not previous.visual_track
+                    or not .008 <= stamp - t <= .10
+                    or np.linalg.norm(palm.xy - previous.xy) > .14 or abs(point[2] - last[2]) > .055):
                 samples.clear()
-        if not same_track and not samples:
-            # The first point must be on the incoming path. Allow a turn only
-            # after this check, with two more observations on this RGB track.
-            prediction = self.image_velocity * gap
-            distance = np.linalg.norm(delta)
-            if (gap > .22 or distance < .09 or np.linalg.norm(prediction) < .06
-                    or np.linalg.norm(delta - prediction) > .045 + .45 * gap
-                    or delta @ prediction < .90 * distance * np.linalg.norm(prediction)):
-                return False
         samples.append((palm, point.copy(), stamp))
-        if len(samples) < 3:
+
+    def _moving_return(self, *, include_depth=False):
+        if len(self.return_samples) != 3:
             return False
-        if same_track:
-            return True
-        first = samples[1][1][:2] - samples[0][1][:2]
-        second = point[:2] - samples[1][1][:2]
-        return (np.linalg.norm(first + second) >= .015 and first @ second > 0.
-                and min(np.linalg.norm(first), np.linalg.norm(second)) >= .003)
+        (_, a, _), (_, b, _), (_, c, _) = self.return_samples
+        # Range-only motion can release a stationary latch after confirmation,
+        # but never establish the identity of a displaced hand.
+        dims = 3 if include_depth else 2
+        first, second = b[:dims] - a[:dims], c[:dims] - b[:dims]
+        u, v = np.linalg.norm(first), np.linalg.norm(second)
+        if min(u, v) < .005:
+            return False
+        threshold = .018 if include_depth else .015
+        return np.linalg.norm(first + second) >= threshold and first @ second >= .7 * u * v
+
+    def _pair_overlap(self, pair):
+        """Only coincident proposals at the owner may precede a two-palm return."""
+        if (len(pair) != 2 or self.palm is None or self.other is None or not self.owner_side
+                or self.conflicting_side or self.rival_track is not None
+                or (self.identity_conflict and not self.pair_overlap)):
+            return False
+        a, b = pair
+        return (a.side == b.side == self.owner_side and not a.inferred_side and not b.inferred_side
+                and min(a.depth, b.depth) > 0 and abs(a.depth - b.depth) <= .025
+                and np.linalg.norm(a.xy - b.xy) <= .65 * min(a.span, b.span)
+                and (a.texture is None or b.texture is None or a.texture_score(b) >= .35)
+                and all(np.linalg.norm(p.xy - self.palm.xy) <= self.palm.span
+                        and np.linalg.norm(p.xy - self.other.xy) > max(.18, p.span + self.other.span)
+                        for p in pair))
+
+    def _separated_pair(self, palm, other, depth):
+        """Match the second palm separately, using only actual two-palm frames."""
+        known = self.other
+        if (palm is None or palm.solo or other is None or known is None
+                or known.side == self.owner_side or other.side == self.owner_side
+                or known.inferred_side or other.inferred_side or min(known.depth, other.depth) <= 0
+                or abs(other.depth - depth) < .10
+                or np.linalg.norm(palm.xy - other.xy) <= max(.18, palm.span + other.span)):
+            return False
+        shift = np.linalg.norm(other.xy - known.xy)
+        dz = abs(other.depth - known.depth)
+        if self.identity_conflict:
+            return self.pair_overlap and shift <= .08 and dz <= .06
+        return bool(other.side and known.side and shift <= .15 and dz <= .15)
+
+    def _rejoins_path(self, stamp):
+        """A turn can cross the old path without following its old velocity."""
+        if (self.rival_track is not None or len(self.owner_views) < 6
+                or not 0. < stamp - self.stamp <= 3. or not self._moving_return()):
+            return False
+        # Require three independent range/size/position matches, not just
+        # travel away from a stale anchor. All three must share an RGB token.
+        for palm, point, _ in self.return_samples:
+            if (not palm.side or palm.inferred_side or palm.side != self.owner_side
+                    or (palm.texture is not None and self.palm.texture is not None
+                        and palm.texture_score(self.palm) < .35)):
+                return False
+            if not any(abs(depth - point[2]) <= .06
+                       and .80 <= palm.span * point[2] / (view.span * depth) <= 1.25
+                       and np.linalg.norm(view.xy - palm.xy) <= .08
+                       and (view.texture is None or palm.texture is None or palm.texture_score(view) >= .35)
+                       for view, depth in self.owner_views):
+                return False
+        return True
 
     def _previous_path_direction(self, point, palm):
         """Match a moving return against a measured section of the original path."""
@@ -136,15 +196,16 @@ class PalmContinuity:
 
     def _identify_return(self, palm, depth, competitor, *, enforce_side):
         """Weigh identity evidence independently of travel from the frozen point."""
-        opposite = (self.side_votes >= 3 and palm.side and not palm.inferred_side
-                    and palm.side != self.palm.side)
-        if opposite and palm.visual_track is not None:
+        opposite = self._opposite_side(palm)
+        if opposite and (self.side_votes >= 3 or self.owner_views) and palm.visual_track is not None:
             self.rival_votes = (self.rival_votes + 1 if self.rival_palm is not None
                                 and palm.visual_track is self.rival_palm.visual_track else 1)
             self.rival_palm = palm
             if self.rival_votes >= self.reject_limit:
                 self.rival_track = palm.visual_track
         owner_score = palm.texture_score(self.palm)
+        if self.palm.texture is not None and palm.texture is not None:
+            self.owner_similarity = owner_score
         rival_score = palm.texture_score(self.paired_other)
         if self.lookalikes:
             # Only use texture if it can distinguish the return from at least
@@ -155,15 +216,15 @@ class PalmContinuity:
             else:
                 rival_score = max(rival_score, min(palm.texture_score(p) for p in self.lookalikes))
         size_ratio = palm.span * depth / (self.palm.span * self.reference[2])
-        owner_match = (palm.matches_appearance(self.palm) and .75 <= size_ratio <= 1.33
+        owner_match = (palm.matches_appearance(self._owner_anchor) and .75 <= size_ratio <= 1.33
                        and owner_score > rival_score + .15)
         pair_match = self.rival_track is not None and palm.excluded_track is self.rival_track
         size = palm.span * depth
         learned_size = sum(.85 * size <= v <= 1.15 * size for v in self.initial_sizes) >= 3
         if not learned_size:
             learned_size = sum(.85 * size <= v <= 1.15 * size for v in self.recent_sizes) >= 3
-        separated_return = (self.rival_votes >= self.reject_limit and palm.side == self.palm.side
-                            and not palm.inferred_side and not self.palm.inferred_side
+        separated_return = (self.rival_votes >= self.reject_limit and palm.side == self.owner_side
+                            and not palm.inferred_side and (self.owner_views or not self.palm.inferred_side)
                             and self.rival_palm.visual_track is self.rival_track
                             and palm.visual_track is not self.rival_track
                             and np.linalg.norm(palm.xy - self.rival_palm.xy) > .18
@@ -176,9 +237,8 @@ class PalmContinuity:
         same_rival = self.rival_track is not None and palm.visual_track is self.rival_track
         competitor = same_rival or (competitor and not owner_match) or (
             not pair_match and not separated_return and rival_score >= .80 and rival_score > owner_score + .15)
-        if enforce_side:
-            competitor |= bool(palm.side and self.palm.side and not palm.inferred_side
-                               and not self.palm.inferred_side and palm.side != self.palm.side)
+        if enforce_side and (self.owner_views or not self.palm.inferred_side):
+            competitor |= opposite
         return owner_match, competitor
 
     def _range_return(self, palm, depth):
@@ -202,8 +262,8 @@ class PalmContinuity:
         token = palm.visual_track if palm is not None else None
         moving_return = False
         if self.palm is not None:
-            near = near and palm is not None and np.isfinite(PalmIdentity.match_score(palm, self.palm, dt))
-            if palm is not None and self.palm.side and palm.side == self.palm.side:
+            near = near and palm is not None and np.isfinite(PalmIdentity.match_score(palm, self._owner_anchor, dt))
+            if palm is not None and self.owner_side and palm.side == self.owner_side:
                 ratio = palm.span * point[2] / (self.palm.span * self.reference[2])
                 gap = stamp - self.stamp
                 reach = min(.18, .045 + .95 * gap)
@@ -256,7 +316,7 @@ class PalmContinuity:
         if palm.texture is not None and self.palm.texture is not None and palm.texture_score(self.palm) < .35:
             return False, True
         size_ratio = point[2] * palm.span / (self.reference[2] * self.palm.span)
-        if (not palm.side or palm.inferred_side or palm.side != (self.palm.side or self.size_side)
+        if (not palm.side or palm.inferred_side or palm.side != (self.owner_side or self.size_side)
                 or not .65 <= size_ratio <= 1.55):
             return False, True
         # Three measured owner-side frames can rejoin a turning hand without
@@ -274,64 +334,90 @@ class PalmContinuity:
         return (palm.visual_track is not None and palm.visual_track is self.palm.visual_track
                 and not (palm.side and self.palm.side and palm.side != self.palm.side))
 
-    def observe(self, point, palm, other, sequence, stamp, velocity, *, fresh, predicted=None, ambiguous_palms=()):
+    def observe(self, point, palm, other, sequence, stamp, velocity, *, fresh,
+                predicted=None, ambiguous_palms=(), flow=False, stale=False):
         """Return False for every control tick using a rejected or unconfirmed frame."""
-        self.resumed = False
+        self.resumed = self.solo_acquired = False
+        fresh = fresh and not (stale or flow)
+        solo = fresh and palm is not None and palm.solo and other is None
+        if not fresh or ambiguous_palms or sequence != self.sequence:
+            self.return_moving = False
+            self.owner_similarity = None
         # RGB ambiguity also arrives on frames with no usable range (and hence
         # no new measurement sequence). Stop both actuators on that very tick.
         conflicting_track = False
-        if fresh and self.palm is not None and palm is not None:
+        if fresh and not solo and self.palm is not None and palm is not None:
             broken_track = (palm.visual_track is not None and self.palm.visual_track is not None
                             and palm.visual_track is not self.palm.visual_track)
-            opposite = (palm.side and self.palm.side and palm.side != self.palm.side
-                        and not palm.inferred_side and not self.palm.inferred_side)
-            if (broken_track and opposite and self.side_votes >= 3 and 0 < stamp - self.stamp <= .55
+            if (broken_track and self._opposite_side(palm) and (self.side_votes >= 3 or self.owner_views)
+                    and 0 < stamp - self.stamp <= .55
                     and np.linalg.norm(palm.xy - self.palm.xy) <= .18):
                 conflicting_track = True
                 self.conflicting_side = palm.side
         if ambiguous_palms or conflicting_track:
+            self.warmup = None
+            self.return_samples.clear()
+            self.pair_overlap = not conflicting_track and self._pair_overlap(ambiguous_palms)
             if len(ambiguous_palms) == 2:
                 a, b = ambiguous_palms
                 if a.side == b.side and not a.inferred_side and not b.inferred_side:
                     self.lookalikes = ambiguous_palms
-                elif (self.palm is not None and self.side_votes >= 3 and a.side and b.side and a.side != b.side
-                      and not a.inferred_side and not b.inferred_side and self.palm.side in (a.side, b.side)):
-                    self.conflicting_side = b.side if self.palm.side == a.side else a.side
+                elif ((self.side_votes >= 3 or self.owner_views) and a.side and b.side and a.side != b.side
+                      and not a.inferred_side and not b.inferred_side and self.owner_side in (a.side, b.side)):
+                    self.conflicting_side = b.side if self.owner_side == a.side else a.side
             self.blocked = self.holding = self.identity_conflict = True
             self.matches = self.match_count = self.identity_votes = 0
             self.return_track = self.return_origin = None
-            self.solo_samples.clear()
             self.decision = "ambiguous_owner"
             return False
-        if not fresh:
-            self.solo_samples.clear()
+        if fresh and (point is None or np.shape(point) != (3,) or not np.isfinite(point).all() or point[2] <= 0):
             self.decision = "no_fresh_depth"
-            self.match_count = 0
-            self.matches = 0
-            self.rejected = 0
-            self.return_track = None
-            self.identity_votes = 0
+            return False
+        if not fresh:
+            # A repeated servo tick can age out before the next image arrives.
+            # Never use that tick as a vote, nor erase distinct fresh samples.
+            if not (stale and sequence == self.sequence):
+                self.warmup = None
+                self.return_samples.clear()
+                self.match_count = self.matches = self.rejected = self.identity_votes = 0
+                self.return_track = None
+            self.decision = "no_fresh_depth"
             # LK and frozen depth can bridge nearby motion, but cannot introduce
             # a distant target or cast a vote for releasing the hold.
             near = point is None or self.reference is None or np.linalg.norm(point - self.reference) <= .06
             return not self.blocked and near
         if sequence == self.sequence:
             return not self.blocked
+        # Palm.solo comes from the detector count, including detections
+        # without usable depth. Never infer it from a missing second descriptor.
+        if solo:
+            changed = self.palm is None or palm.visual_track is not self.palm.visual_track
+            if not changed:
+                # Nearby replacements can share the visual token. A jump
+                # beyond the current motion estimate starts a new filter.
+                dt = np.clip(stamp - self.stamp, 0., .08)
+                travel = min(.035, float(np.linalg.norm(velocity)) * dt)
+                changed = stamp - self.stamp > .30 or np.linalg.norm(point - self.reference) > .06 + travel
+            if changed or self.blocked or self.holding:
+                restarting = self.reference is not None or self.blocked or self.holding
+                self.reset()
+                self.solo_acquired = True
+                self.resumed = restarting
         if self.frame_stamp is not None and not 0 < stamp - self.frame_stamp <= .15:
             self.rejected = self.matches = 0
             self.return_track = None
             self.identity_votes = 0
         self.match_count = 0
-        self.decision = "accepted"
+        self.decision = "solo_acquired" if self.resumed else "accepted"
         self.frame_stamp = stamp
         self.sequence = sequence
-        if self.reference is not None:
+        if not solo and self.reference is not None:
             dt = np.clip(stamp - self.stamp, 0., .08)
             step = velocity * dt
             step *= min(1., .035 / max(np.linalg.norm(step), 1e-9))
             offset = point - self.reference
             error = np.linalg.norm(offset - step)
-            # A known competing palm can be selected upstream after it stays solo.
+            # Multiple detections still need an unambiguous owner.
             competitor = (self.other is not None and palm is not None and self.palm is not None
                           and np.linalg.norm(self.other.xy - self.palm.xy) > .075
                           and np.isfinite(PalmIdentity.match_score(palm, self.other, dt))
@@ -353,26 +439,41 @@ class PalmContinuity:
                 owner_match, competitor = self._identify_return(
                     palm, point[2], competitor, enforce_side=self.holding or long_gap)
                 owner_match |= range_return and not competitor
+            replayed_path = False
             if self.identity_conflict:
-                owner_match, competitor = self._resolve_overlap(palm, point, stamp, offset, owner_match, competitor)
+                if (not competitor and self.rival_track is None and stamp - self.stamp <= 1.5
+                        and self._separated_pair(palm, other, point[2])):
+                    # Geometry may seed the first frame. The last two must
+                    # explicitly identify the other hand as the opposite side.
+                    if not other.side:
+                        self.return_samples.clear()
+                    self._sample_return(palm, point, stamp, separated=True)
+                    replayed_path = self._rejoins_path(stamp)
+                else:
+                    self.return_samples.clear()
+                owner_match, competitor = self._resolve_overlap(
+                    palm, point, stamp, offset, owner_match or replayed_path, competitor)
+                replayed_path = replayed_path and not competitor
                 if not competitor and palm is not None:
                     # A hand can rotate through an overlap, then re-enter the
                     # old palm-sized image region at the original range.
-                    near_anchor = (palm.side and palm.side == self.palm.side and not palm.inferred_side
+                    near_anchor = (palm.side and palm.side == self.owner_side and not palm.inferred_side
                                    and palm.depth > 0 and abs(palm.depth - point[2]) <= .035
                                    and abs(offset[2]) <= .045 and np.linalg.norm(palm.xy - self.palm.xy)
                                    <= min(.10, 1.25 * self.palm.span))
                     visual_match = visual_match or near_anchor or self._range_return(palm, point[2])
             if self.holding or long_gap or (not (close or visual_match) or competitor):
-                if (self.identity_conflict or competitor or self.rival_track is not None
-                        or self.other is not None or other is not None):
-                    self.solo_samples.clear()
-                    solo_return = False
-                else:
-                    solo_return = self._solo_return(palm, point, stamp, same_track)
-                if not solo_return and not self._confirm_return(
+                self.warmup = None
+                if not self.identity_conflict:
+                    if (not competitor and self.rival_track is None
+                            and self._separated_pair(palm, other, point[2])):
+                        self._sample_return(palm, point, stamp, separated=True)
+                        replayed_path = self._rejoins_path(stamp)
+                    else:
+                        self.return_samples.clear()
+                if not replayed_path and not self._confirm_return(
                         point, palm, stamp, dt, offset, error, visual_match, competitor, owner_match):
-                    self.match_count = max(self.matches, self.identity_votes, len(self.solo_samples))
+                    self.match_count = max(self.matches, self.identity_votes)
                     self.decision = ("competing_palm" if competitor else
                                      "confirming_return" if self.match_count else "unmatched_jump")
                     self.blocked = True
@@ -381,23 +482,25 @@ class PalmContinuity:
                         self.holding = True
                         self.matches = self.identity_votes = 0
                     return False
-                self.match_count = max(self.matches, self.identity_votes, len(self.solo_samples))
+                self.match_count = max(self.matches, self.identity_votes,
+                                       len(self.return_samples) if replayed_path else 0)
                 self.decision = "confirmed_return"
-                self.resumed = self.holding or long_gap or range_return or solo_return
-        self.solo_samples.clear()
-        self.image_velocity = None
-        if (self.palm is not None and palm is not None and not self.blocked
-                and self.palm.uncontested and palm.uncontested and palm.visual_track is not None
-                and palm.visual_track is self.palm.visual_track and .01 <= stamp - self.stamp <= .12):
-            speed = (palm.xy - self.palm.xy) / (stamp - self.stamp)
-            # A single noisy jump must not establish an incoming sweep.
-            prior = self.last_image_step
-            if (prior is not None and min(np.linalg.norm(prior), np.linalg.norm(speed)) > .35
-                    and prior @ speed > .85 * np.linalg.norm(prior) * np.linalg.norm(speed)):
-                self.image_velocity = (prior + speed) * .5
-            self.last_image_step = speed
+                self.resumed = self.holding or long_gap or range_return or replayed_path
+        # Reuse the last few measured positions only while the freshly reset
+        # filter warms up. No old velocity or stale target is carried over.
+        if self.resumed:
+            self.warmup = stamp
+            if solo:
+                self._sample_return(palm, point, stamp)
+        elif (self.warmup is not None and 0 < stamp - self.warmup <= .20 and palm is not None
+              and self.palm is not None and palm.visual_track is self.palm.visual_track
+              and palm.solo and other is None):
+            self._sample_return(palm, point, stamp)
         else:
-            self.last_image_step = None
+            self.warmup = None
+            self.return_samples.clear()
+        self.return_moving = self.warmup is not None and self._moving_return(include_depth=True)
+        self.pair_overlap = False
         self.return_track = self.return_origin = None
         self.rejected = self.matches = self.identity_votes = 0
         self.holding = self.identity_conflict = False
@@ -410,6 +513,11 @@ class PalmContinuity:
                 self.history.append((self.reference, self.palm, delta))
         self.rival_track = self.rival_palm = None
         self.rival_votes = 0
+        if (palm is None or self.palm is None or palm.visual_track is None
+                or palm.visual_track is not self.palm.visual_track):
+            self.owner_views.clear()
+            if palm is not None and palm.visual_track is not None:
+                self.side_votes = 0
         if palm is None or not palm.side or palm.inferred_side:
             self.side_votes = 0
         elif self.palm is not None and self.palm.side == palm.side:
@@ -421,6 +529,9 @@ class PalmContinuity:
                 self.initial_sizes.clear()
                 self.recent_sizes.clear()
                 self.size_side = palm.side
+                self.owner_views.clear()
+            if palm.visual_track is not None and palm.depth > 0 and abs(palm.depth - point[2]) <= .025:
+                self.owner_views.append((palm, point[2]))
             size = palm.span * point[2]
             self.recent_sizes.append(size)
             if len(self.initial_sizes) < 8:

@@ -18,6 +18,18 @@ MAX_TRACKING_ERROR_RAD = math.radians(40.0)
 # Conservative software horizon for stale feedback and commanded deceleration;
 # not a measured braking guarantee for the physical arm.
 DOWNWARD_HORIZON_S = 0.60
+TABLE_APPROACH_S = .12
+
+
+def trajectory_downward_cap(limited_z_velocity, commanded_height, measured_height):
+    """Bound residual downward motion from the joint ramp and damped IK.
+
+    Above the slowdown height allow only as much extra downward speed as
+    the remaining clearance permits. At and below it enforce the existing
+    limited Z command without any extra allowance.
+    """
+    gap = min(commanded_height, measured_height) - SLOWDOWN_HEIGHT_M
+    return max(0., -limited_z_velocity) + max(0., gap) / TABLE_APPROACH_S
 
 
 class FrozenDepthGate:
@@ -92,7 +104,7 @@ class FrozenDepthGate:
         return 'ready'
 
 
-def feedback_error(snapshot, now):
+def feedback_error(snapshot, now, *, j5_guard=None):
     """Reject stale, incomplete or implausibly divergent actual feedback."""
     if snapshot is None:
         return '实际关节反馈缺失，跟随已暂停'
@@ -108,6 +120,8 @@ def feedback_error(snapshot, now):
         if (actual.shape != (6,) or command.shape != (6,)
                 or not np.all(np.isfinite(actual)) or not np.all(np.isfinite(command))):
             return '实际关节反馈无效，跟随已暂停'
+        if j5_guard is not None:
+            j5_guard.check(snapshot)
         if np.max(np.abs(actual - command)) > MAX_TRACKING_ERROR_RAD:
             return '实际关节与指令偏差过大，跟随已暂停'
     except (KeyError, TypeError, ValueError, OverflowError):

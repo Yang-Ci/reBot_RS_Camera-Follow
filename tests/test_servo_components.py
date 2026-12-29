@@ -8,9 +8,54 @@ from robot_follow.configuration.follow import FollowConfiguration
 from robot_follow.control.components import ServoComponents
 from robot_follow.control.state import ServoState
 from robot_follow.control.timing import LateralMotion, OpticalFlowSpeedLimit
+from robot_follow.control.trajectory import JointTrajectory
 from robot_follow.perception.palm_identity import Palm
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class WristTrajectoryTests(unittest.TestCase):
+    def setUp(self):
+        self.ramp = JointTrajectory(acceleration_rise_s=.015)
+        self.request = np.array([1., .5, 0., 0., 0., 0.])
+
+    def step(self, target, limits=()):
+        return self.ramp.update(target, .005, np.eye(6), limits, 1.4, .70)
+
+    def test_acceleration_rises_together_and_reset_clears_history(self):
+        speeds = np.array([self.step(self.request) for _ in range(4)])
+        np.testing.assert_allclose(speeds[:, 1], speeds[:, 0] * .5)
+        np.testing.assert_allclose(np.diff(speeds[:, 0], prepend=0.), [.04/3, .08/3, .04, .04])
+        self.ramp.reset()
+        np.testing.assert_allclose(self.step(self.request), speeds[0])
+
+    def test_braking_and_wall_projection_take_precedence(self):
+        self.ramp.previous[:] = [.5, 0., 0., 0., 0., 0.]
+        self.assertAlmostEqual(self.step(np.zeros(6))[0], .46)
+        wall = [(np.array([1., 0., 0.]), 0.)]
+        self.assertAlmostEqual(self.step(self.request, wall)[0], 0.)
+        self.assertLessEqual(self.step(self.request)[0], .04/3 + 1e-9)
+
+    def test_table_projection_preserves_horizontal_ramp_until_reset(self):
+        table = [(np.array([0., 0., -1.]), 0.)]
+        request = np.array([1., 0., -.1, 0., 0., 0.])
+        speeds = np.array([self.step(request, table) for _ in range(6)])
+        np.testing.assert_array_equal(speeds[:, 2], 0.)
+        np.testing.assert_allclose(np.diff(speeds[-3:, 0]), .04)
+        self.assertGreater(self.ramp.projection_delta, 0.)
+        self.ramp.reset()
+        self.assertEqual(self.ramp.projection_delta, 0.)
+        np.testing.assert_allclose(self.step(request), request * (.04 / 3))
+
+    def test_blocked_axis_restarts_without_inheriting_tangential_acceleration(self):
+        table = [(np.array([0., 0., -1.]), 0.)]
+        request = np.array([1., 0., -.6, 0., 0., 0.])
+        for _ in range(6):
+            sliding = self.step(request, table)
+        released = self.step(request)
+        self.assertGreater(released[0] - sliding[0], .04 / 3)
+        self.assertAlmostEqual(released[2], -.04 / 3)
+        self.assertEqual(self.ramp.projection_delta, 0.)
 
 
 class ServoComponentsTests(unittest.TestCase):
@@ -43,6 +88,59 @@ class ServoComponentsTests(unittest.TestCase):
         for i, x in enumerate((0., .002, .003, -.040, .003, .003, .02, .04)):
             motion.update([x, .01, .35], hand, i, i*.02 + (.2 if i == 7 else 0.), .35)
             self.assertEqual(motion.weight, 0.)
+
+    def test_image_correction_brakes_first_then_follows_confirmed_turn(self):
+        motion = LateralMotion()
+        hand = Palm(0, np.array([.5, .375]), .15, 'Right', .35, visual_track=object())
+
+        def command(seq, x):
+            motion.update([x, 0., .35], hand, seq, seq * .04, .35)
+            v = np.array([.2, 0.])
+            motion.correct_xy(v, .35, np.full(2, 2.), 1., .03, .22)
+            self.assertEqual(v[1], 0.)
+            return v[0]
+
+        self.assertEqual(command(0, 0.), .2)
+        self.assertEqual(command(1, .02), .2)
+        self.assertEqual(command(1, .04), .2)
+        self.assertGreater(command(2, .04), .2)
+        self.assertTrue(motion.moving_along_sweep(np.array([.08, 0., 0.]), .06))
+        self.assertFalse(motion.moving_along_sweep(np.array([0., .3, .3]), .06))
+        braking = command(3, .02)
+        self.assertGreaterEqual(braking, 0.)
+        self.assertLess(braking, .2)
+        self.assertEqual(command(3, .00), braking)
+        self.assertTrue(-.22 <= command(4, 0.) < 0.)
+        hand.visual_track = object()
+        self.assertEqual(command(5, -.02), .2)
+
+    def test_image_correction_expires_and_drops_outliers(self):
+        hand = Palm(0, np.array([.5, .375]), .15, 'Right', .35, visual_track=object())
+        for seq, x in ((3, .14), (6, .05)):
+            motion = LateralMotion()
+            for i in range(3):
+                motion.update([.02 * i, 0., .35], hand, i, i * .04, .35)
+            motion.update([x, 0., .35], hand, seq, seq * .04, .35)
+            v = np.array([.1, 0.])
+            motion.correct_xy(v, .35, np.ones(2), 1., .03, .6)
+            np.testing.assert_array_equal(v, [.1, 0.])
+            self.assertEqual(motion.weight, 0.)
+
+    def test_closed_loop_turn_and_stationary_hand_after_camera_disturbance(self):
+        from tools.compare_ibvs import Scenario, metrics, run
+
+        sweep = Scenario(half=.32, amplitude=.08)
+        trace = run(sweep)
+        turn = metrics(sweep, trace)
+        self.assertLessEqual(turn['turn_ms'], 190)
+        self.assertLess(turn['mean_mm'], 53.)
+        self.assertLessEqual(turn['peak_m_s'], .4)
+        self.assertGreater(np.ptp(trace[2][:, 0]), .06)
+        for noise in (0., 1.5):
+            still = Scenario(amplitude=0., noise=noise)
+            result = metrics(still, run(still))
+            self.assertLess(result['end_mm'], 8.)
+            self.assertLess(result['rest_swing_mm'], 1.)
 
     def test_optical_flow_limit_uses_elapsed_frames_and_recovers_on_measurements(self):
         limit = OpticalFlowSpeedLimit()

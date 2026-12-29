@@ -57,7 +57,7 @@ def main():
             signal.signal(sig, request_stop)
         session = GravitySession(robot, publisher)
         try:
-            session.start()
+            session.start(cancelled=lambda: stopping[0])
         except Exception as exc:
             # Report before the SDK's return-and-disable cleanup, not seconds later.
             print(f'错误: 重力示教启动检查失败：{exc}；即将回零并失能。', flush=True)
@@ -80,6 +80,11 @@ def main():
                     stopped = True
                     break
                 except Exception as exc:
+                    if robot.is_stopping():
+                        # A failed zero check after shutdown is terminal. Retrying
+                        # the handoff would wait for telemetry on a closed bus.
+                        stopped = robot.io.arm.is_stopped
+                        raise
                     if phase:
                         phase.close()
                         phase = None
@@ -102,35 +107,37 @@ def main():
                 session.publish_fault()
             time.sleep(.01 if not session.error else .1)
     finally:
-        # Never deliberately exit a live teaching session with stale feedback.
-        if session is not None and session.attached:
-            session.sender.fault.set()
-            print('错误: 示教会话仍在运行，请支撑机械臂并使用硬件急停。', flush=True)
-            while session.attached and not robot.is_stopping():
-                if stopping[0]:
-                    try:
-                        session.stop()
-                        stopped = True
-                        break
-                    except Exception:
-                        stopping[0] = False
-                time.sleep(.1)
-        if robot is not None and not stopped and (session is None or not session.attached):
-            robot.stop()
-        if phase:
-            phase.close()
-        if publisher:
-            publisher.close()
-        if ready:
-            try:
-                Path(ready).unlink()
-            except FileNotFoundError:
-                pass
+        try:
+            # A live failed handoff can be retried while still holding position.
+            # After SDK shutdown wait for the worker, never read the closed bus.
+            if session is not None and session.attached and not robot.is_stopping():
+                session.sender.fault.set()
+                print('错误: 示教会话仍在运行，请支撑机械臂并检查硬件急停。', flush=True)
+                while session.attached and not robot.is_stopping():
+                    if stopping[0]:
+                        try:
+                            session.stop()
+                            stopped = True
+                            break
+                        except Exception:
+                            if robot.is_stopping():
+                                raise
+                            stopping[0] = False
+                    time.sleep(.1)
+            if robot is not None and not stopped and not getattr(robot.io.arm, 'is_stopped', False):
+                robot.stop()
+        finally:
+            if phase:
+                phase.close()
+            if publisher:
+                publisher.close()
+            if ready:
+                Path(ready).unlink(missing_ok=True)
 
 
 if __name__ == '__main__':
     try:
         main()
     except Exception as exc:
-        print(f'错误: 重力示教启动失败：{exc}', file=sys.stderr, flush=True)
+        print(f'错误: 重力示教未正常完成，{exc}', file=sys.stderr, flush=True)
         sys.exit(1)

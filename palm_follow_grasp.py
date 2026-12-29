@@ -11,7 +11,7 @@
          （包含前馈、分方向增益、软饱和与换向平滑）
 
   【抓取】拇指尖(4)—食指尖(8) 像素距离 → One Euro 滤波 → 线性映射为
-         夹爪 J7 目标角度（度）→ 随 100Hz 关节指令经 rebot_control
+         夹爪 J7 目标角度（度）→ 随关节指令经 rebot_control
          第 7 通道下发（单一 CAN 主机，无总线冲突）。
 
 运行模式：
@@ -30,7 +30,7 @@
 
 ⚠️ 首次运行前：
     1. 夹爪开合标定：tools/gripper_j7_calibrate.py（结果写入 config/grasp.yaml）
-    2. 核对相机 URDF 位姿和 config/joint_offset.json
+    2. 核对相机 URDF 位姿，手动设置本机 HOME，命令行用 --home-file 指定已保存的起点
     3. 先用固定假目标低速测试跟随（--gain 1.5 --max-vel 0.10），再上真人手
 """
 
@@ -48,7 +48,6 @@ from datetime import datetime
 import numpy as np
 import cv2
 import yaml
-from pynput import keyboard as pynput_kb
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -60,14 +59,21 @@ from robot_follow.control.feedback import (verify_home_joint_position,
     near_limit_j2_floor, near_limit_feedback_error as near_limit_feedback_error,
     feedback_corrected_joints as feedback_corrected_joints)
 from robot_follow.perception.ir_filter import in_ir_gripper_region, ir_gripper_detection
-from robot_follow.perception.depth import DepthGate
+from robot_follow.perception.depth import (DepthGate, PALM_SUPPORTED_MARGIN_M,
+                                           REACQUISITION_DEPTH_MARGIN_M)
+from robot_follow.control.planar import PlanarFollower
+from robot_follow.control.hand_rings import (HandRings, START_DEG, STOP_DEG, CONFIRM_S,
+                                             FAST_START_DEG, FAST_CONFIRM_S)
+from robot_follow.presentation.hand_rings import RingGuide
+from robot_follow.runtime.webcam import run_webcam_vision
 from robot_follow.perception.pipeline import HandPipeline
-from robot_follow.hardware.camera import CameraSession
+from robot_follow.perception.scheduling import vision_cores
+from robot_follow.hardware.camera import CameraSession, frame_coverage, stream_options
 from robot_follow.perception.calibration import verify_orbbec_camera
 from robot_follow.control.guards import (pause_outside_workspace, pause_runtime_workspace,
     apply_stationary_joint_hold)
 from robot_follow.runtime.observation import TargetObservation
-from robot_follow.runtime.control import RunControl
+from robot_follow.runtime.control import EMPTY_RETURN_S, RunControl
 from robot_follow.runtime.home import HomeOptions, initialize_home
 from robot_follow.runtime.telemetry import LiveTelemetryPublisher, PhaseTelemetry
 from robot_follow.perception.start_gesture import OpenPalmStartGate
@@ -95,19 +101,8 @@ from palm_detection import (PalmDetector, PalmTracker, OneEuroFilter,
 
 
 # ─── 初始位姿 ────────────────────────────────────────────────
-# 已用 URDF + Pinocchio 网格搜索验证远离奇异。⚠️ 不要用全零位
-# （全零位在 J2/J3 限位边界上且可操作度仅 0.0017，近奇异）。
-HOME_JOINT_POS = [0.0, 1.2, 1.05, 0.0, 0.0, 0.0]
-
-# 自定义 HOME：若存在 tools/teach_home.py 生成的 config/home_pose.json 则优先使用
-_HOME_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "config", "home_pose.json")
-if os.path.exists(_HOME_FILE):
-    with open(_HOME_FILE) as _f:
-        _home = json.load(_f)
-    HOME_JOINT_POS = _home["home_joint_pos"]
-    print(f"[HOME] 使用示教 HOME: {np.round(HOME_JOINT_POS, 3).tolist()}"
-          f"  (TCP≈{np.round(_home['tcp_position'], 3).tolist()})")
+# 离线视觉模式不依赖本机示教文件。真机启动前必须验证选定的 HOME。
+_HOME_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "home_pose.json")
 
 # ─── 视觉伺服控制参数 ───────────────────────────────────────
 # Legacy public constants remain available to existing integrations.
@@ -125,7 +120,7 @@ def load_follow_cfg(path):
 def load_camera_follow_cfg(camera, explicit_path, config_dir):
     """按相机叠加默认参数；显式配置始终优先。"""
     cfg = load_follow_cfg(explicit_path or os.path.join(config_dir, 'follow.yaml'))
-    if camera in ('gemini305', 'gemini336') and explicit_path is None:
+    if camera in ('gemini305', 'gemini336', 'd435i') and explicit_path is None:
         profile_path = os.path.join(config_dir, f'follow_{camera}.yaml')
         with open(profile_path, encoding='utf-8') as f:
             profile = yaml.safe_load(f) or {}
@@ -162,6 +157,8 @@ def main():
 def _run(resources):
     args = parse_args()
     resources.web_control = args.web_control
+    webcam = args.camera == 'webcam'
+    d435i = args.camera == 'd435i'
     if args.web_auto_follow:
         raise ValueError('--web-auto-follow 已停用：HOME 后请按 R 或张开手掌 2 秒')
     web_shutdown_requested = [False]
@@ -180,15 +177,14 @@ def _run(resources):
         raise ValueError('--home-speed 必须大于 0 且不超过 0.5 rad/s（约 28.65°/s）')
     if args.keep_gripper_position and not args.no_gripper:
         raise ValueError('--keep-gripper-position 需要同时指定 --no-gripper')
-    home_joint_pos = np.asarray(HOME_JOINT_POS, dtype=float)
-    if args.home_file:
-        with open(args.home_file, encoding='utf-8') as f:
-            home_joint_pos = np.asarray(json.load(f)['home_joint_pos'], dtype=float)
-        print(f'[HOME] 采用指定文件: {args.home_file}', flush=True)
-    if home_joint_pos.shape != (6,) or not np.all(np.isfinite(home_joint_pos)):
-        raise ValueError('HOME 文件必须包含 6 个有限关节角')
+    home_joint_pos = None
     if not args.no_arm:
-        from rebot_adapter import load_soft_joint_limits, validate_home_target
+        home_path = args.home_file or _HOME_FILE
+        if not os.path.isfile(home_path):
+            raise ValueError(f'未找到 HOME 文件 {home_path}，请先在控制台设置起点，再用 --home-file 指定已保存的 HOME')
+        from rebot_adapter import load_home_for_motion, load_soft_joint_limits, validate_home_target
+        home_joint_pos = load_home_for_motion(home_path)
+        print(f'[HOME] 采用六轴绝对电机角，来自 {home_path}', flush=True)
         lower, upper = load_soft_joint_limits()
         near_limit_preflight = validate_home_target(home_joint_pos, lower, upper,
                                                   enabled=args.allow_home_limit_recovery)
@@ -197,15 +193,31 @@ def _run(resources):
                 (args.home_j2_command_offset and not near_limit_preflight)):
             raise ValueError('J2 指令补偿仅支持近限位 HOME，范围 0~2°')
 
+    if not args.web_control:
+        from pynput import keyboard as pynput_kb
+
     # 跟随参数：yaml 为默认值，命令行参数优先级更高
     config_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config')
     follow_cfg = load_camera_follow_cfg(args.camera, args.follow_cfg, config_dir)
-    if args.stationary_joint_hold is not None:
+    if args.camera == 'gemini305' or webcam:
+        follow_cfg['follow']['stationary_joint_hold'] = False
+    elif args.stationary_joint_hold is not None:
         follow_cfg['follow']['stationary_joint_hold'] = args.stationary_joint_hold
     validate_follow_cfg(follow_cfg)
     print(f"[配置] 静止关节保持：{'开启' if follow_cfg['follow']['stationary_joint_hold'] else '关闭'}", flush=True)
     runtime_config = copy.deepcopy(_legacy_follow_config)
+    # Match the existing SDK position sender. Set the period before deriving
+    # the loss, coast and static-hold counters from durations in the profile.
+    if d435i or webcam:
+        runtime_config.ctrl_rate = .005
     runtime_config.apply_follow_cfg(follow_cfg)
+    if not args.no_arm:
+        if (d435i and not args.no_follow
+                and runtime_config.workspace_min[1] <= -runtime_config.workspace_radius):
+            print(f'[工作区] D435i 负 Y 方向按水平半径 {runtime_config.workspace_radius * 100:g} cm 限速，'
+                  '请确认右侧净空、线缆余量和回零路径', flush=True)
+        from rebot_adapter import validate_home_workspace
+        validate_home_workspace(home_joint_pos, follow_cfg['workspace'], near_limit=near_limit_preflight)
     fcfg = follow_cfg["follow"]
 
     motion = resolve_motion_options(args, fcfg)
@@ -251,7 +263,7 @@ def _run(resources):
 
     # ── 相机位姿（仅跟随模式需要）──
     T_tcp_camera = None
-    if follow_enabled and not args.no_arm and args.camera != 'd435i':
+    if follow_enabled and not args.no_arm and args.camera not in ('d435i', 'webcam'):
         from rebot_adapter import URDF_PATH
         from urdf_camera_pose import gemini2_nominal_tcp_camera, gemini305_nominal_tcp_camera, gemini336_nominal_tcp_camera
         pose = {'gemini2': gemini2_nominal_tcp_camera, 'gemini305': gemini305_nominal_tcp_camera,
@@ -262,30 +274,49 @@ def _run(resources):
     # ── 相机与检测 ──
     if args.camera == "d435i":
         from realsense_camera import RealSenseCamera as Camera
+    elif webcam:
+        from robot_follow.hardware.webcam import WebcamCamera as Camera
     else:
         from gemini2_camera import Gemini2Camera as Camera
     print(f"初始化 {args.camera} 相机（{camera_fps} fps）...")
-    camera_kwargs = dict(fps=camera_fps, color_exposure_ms=color_exposure_ms)
-    if args.web_control and args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i') and os.environ.get('REBOT_CAMERA_SERIAL'):
+    camera_kwargs = stream_options(args.camera, camera_fps)
+    if webcam:
+        camera_kwargs['serial'] = args.webcam_device
+    else:
+        camera_kwargs['color_exposure_ms'] = color_exposure_ms
+    if args.web_control and os.environ.get('REBOT_CAMERA_SERIAL'):
         camera_kwargs['serial'] = os.environ['REBOT_CAMERA_SERIAL']
     if args.camera == "d435i":
         camera_kwargs["ir_emitter"] = ("off" if args.ir_emitter == "off" or
                                        (args.ir_emitter == "auto" and args.no_arm)
                                        else "on")
     def validate_camera(camera):
-        if args.camera != "d435i":
+        if args.camera not in ("d435i", "webcam"):
             verify_orbbec_camera(camera, args.camera, None, require_calibration=False)
 
     camera_session = CameraSession(lambda: Camera(**camera_kwargs), validate_camera)
     resources.camera = camera_session
     cam = camera_session.open()
+    ring_guide = RingGuide.for_camera(args.camera, cam)
+    if ring_guide is not None and follow_enabled:
+        print(f'[跟随圈] 启动 {START_DEG:g}°，常规确认 {CONFIRM_S:g} 秒，'
+              f'{FAST_START_DEG:g}° 以上同向 3 帧且至少 {FAST_CONFIRM_S*1000:g} ms 可提前启动，'
+              f'停止 {STOP_DEG:g}°', flush=True)
     if follow_enabled and not args.no_arm and args.camera == "d435i":
         from rebot_adapter import URDF_PATH
         from urdf_camera_pose import d435i_nominal_tcp_camera
         T_tcp_camera = d435i_nominal_tcp_camera(URDF_PATH, runtime_config.tool_offset, has_color=cam.has_color)
         print(f"[相机位姿] D435i 使用 URDF 名义位姿（{'彩色' if cam.has_color else '红外'}光学坐标）；请核对实际安装和运动方向", flush=True)
         print(T_tcp_camera, flush=True)
-    fx, fy, cx, cy = cam.fx, cam.fy, cam.cx, cam.cy
+    if webcam:
+        cx, cy = cam.width / 2., cam.height / 2.
+        print(f'[电脑摄像头] {cam.device_name} · {cam.width}×{cam.height} · 镜像，固定基座 Y/Z 平面')
+    else:
+        fx, fy, cx, cy = cam.fx, cam.fy, cam.cx, cam.cy
+    if args.camera == 'gemini305' or (args.camera == 'd435i' and cam.has_color):
+        angles, spans = frame_coverage(cam, desired_depth)
+        print(f'[{args.camera}] RGB 内参估算 FOV {angles[0]:.1f}° × {angles[1]:.1f}°，'
+              f'{desired_depth*100:.1f} cm 处覆盖 {spans[0]*100:.1f} × {spans[1]*100:.1f} cm')
 
     def project_pixel(u, v, depth):
         if args.camera in ("d435i", "gemini305", "gemini336"):
@@ -296,7 +327,8 @@ def _run(resources):
         return pixel_to_3d(u, v, depth, fx, fy, cx, cy)
     # 捏合像素阈值按 640 宽标定（grasp.yaml 中 closed_px/open_px）；
     # 相机实际分辨率不同时（如 60fps 模式下 1280x720）按比例自动换算
-    pinch_scale = cam.width / 640.0 if cam.width != 640 else 1.0
+    # D435i 848×480 expands the horizontal crop with unchanged focal length.
+    pinch_scale = 1.0 if args.camera == 'd435i' else cam.width / 640.0
     if gripper_settings.palm_ratio_range is None and pinch_scale != 1.0:
         pinch_closed_px *= pinch_scale
         pinch_open_px *= pinch_scale
@@ -306,13 +338,17 @@ def _run(resources):
 
     print("初始化手掌检测...")
     ir_image = (args.camera == "d435i" and not getattr(cam, "has_color", True))
+    d435i_rgb = args.camera == 'd435i' and not ir_image
     if ir_image:
         print("[检测器] 红外模式：9px 中值滤波，检测阈值 0.3；启用夹爪区域过滤")
-        detector = PalmDetector(backend=args.detector_backend,
+        detector = PalmDetector(backend=args.detector_backend, lock_target=True,
                                 min_detection_confidence=0.3,
                                 min_presence_confidence=0.3)
-    elif args.camera == "gemini305":
-        detector = PalmDetector(backend=args.detector_backend, lock_target=True)
+    elif args.camera == "gemini305" or d435i_rgb or webcam:
+        # MediaPipe creates CPU workers here. Restore the main thread's
+        # affinity before starting the robot, feedback and servo threads.
+        with vision_cores(d435i_rgb and args.detector_backend != 'gpu'):
+            detector = PalmDetector(backend=args.detector_backend, lock_target=True)
     else:
         detector = PalmDetector(backend=args.detector_backend)
     resources.detector = detector
@@ -328,7 +364,9 @@ def _run(resources):
     if args.web_control and os.environ.get('REBOT_WEB_PREVIEW_PATH'):
         try:
             from web_camera_preview import CameraPreviewWriter, StartupCameraPreview
-            preview_writer = CameraPreviewWriter(os.environ['REBOT_WEB_PREVIEW_PATH'], stabilize=args.camera == 'gemini305')
+            preview_writer = CameraPreviewWriter(os.environ['REBOT_WEB_PREVIEW_PATH'],
+                                                stabilize=args.camera == 'gemini305' or d435i_rgb,
+                                                rgb_only=webcam, ring_guide=ring_guide)
             resources.preview_writer = preview_writer
             startup_preview = StartupCameraPreview(cam, preview_writer)
             resources.startup_preview = startup_preview
@@ -431,18 +469,23 @@ def _run(resources):
     # ── 共享状态 ────────────────────────────────────────────
     lock = threading.Lock()
     observation = TargetObservation()  # 访问由 lock 保护
-    run_control = RunControl(following=False)
-    if follow_enabled:
-        print('[跟随] HOME 已就绪，等待按 R 或张开手掌 2 秒', flush=True)
+    run_control = RunControl(following=False, gesture_start_allowed=not webcam)
+    if follow_enabled and robot is not None:
+        print('[跟随] HOME 已就绪，等待按 R' + ('' if webcam else ' 或张开手掌 2 秒'), flush=True)
+        if d435i or webcam:
+            print(f'[跟随] 连续 {EMPTY_RETURN_S:g} 秒未检测到手将回零失能并退出，提前按空格暂停可取消倒计时', flush=True)
     control_status = {"joint_speed": 0.0, "error": "", "active": False}
 
     bearing_depth = args.camera == 'gemini305' and not args.linear_palm_filter
-    observation.guard_pinch = bool(robot is not None and follow_enabled and bearing_depth
-                                   and runtime_config.kf_enable and grasp_cfg['gripper']['enabled'])
-    if follow_enabled:
+    observation.guard_pinch = bool(robot is not None and follow_enabled and grasp_on
+                                   and (d435i or (bearing_depth and runtime_config.kf_enable)))
+    if webcam:
+        print(f'电脑摄像头相对跟随，右 +Y、上 +Z，目标偏移 ≤ 10 cm，最大速度 {max_vel_cart:g} m/s')
+    elif follow_enabled:
+        feedforward = '双圈横向短时补偿' if d435i else runtime_config.vel_feedforward
         print(f"跟随参数: 距离 {desired_depth}m  "
               f"gain(x/y/z)={lambda_gain_xyz.tolist()}  "
-              f"max_vel={max_vel_cart}  前馈={runtime_config.vel_feedforward}")
+              f"max_vel={max_vel_cart}  前馈={feedforward}")
         if runtime_config.kf_enable:
             print(f"掌心滤波器: {'视线与深度 EKF' if bearing_depth else '线性 KF'}", flush=True)
             print(f"卡尔曼: Q={runtime_config.kf_q} R={runtime_config.kf_r} Rxy={runtime_config.kf_r_xy} Rz={runtime_config.kf_r_z} "
@@ -479,6 +522,9 @@ def _run(resources):
             return
         with lock:
             run_control.following = False
+            run_control.clear_empty_scene()
+            if '秒后自动回零' in control_status.get('error', ''):
+                control_status['error'] = '手动暂停，按 R 或点击开始跟随恢复'
             run_control.gesture_start_allowed = False
             if run_control.returning_home:
                 run_control.cancel_home.set()
@@ -516,7 +562,7 @@ def _run(resources):
         resources.keyboard = kb_listener
         kb_listener.start()
 
-    # ── 伺服控制线程（100Hz；--no-arm 时不启动）───────────
+    # ── 伺服控制线程（--no-arm 时不启动）───────────
     stop_ctrl = threading.Event()
     resources.stop_event = stop_ctrl
     servo_components = ServoComponents.from_configuration(runtime_config, bearing_depth=bearing_depth)
@@ -525,17 +571,18 @@ def _run(resources):
     depth_gate = DepthGate(
         desired_depth=desired_depth, max_jump=runtime_config.z3d_max_jump,
         max_step=runtime_config.z3d_max_rate, freeze_seconds=runtime_config.z_freeze_max,
-        depth_filter=depth_oe, direct_palm_depth=(args.camera == "gemini305"))
-    hand_pipeline = HandPipeline(
+        depth_filter=depth_oe, direct_palm_depth=(args.camera == "gemini305"),
+        palm_margin=REACQUISITION_DEPTH_MARGIN_M if d435i_rgb else PALM_SUPPORTED_MARGIN_M)
+    hand_pipeline = None if webcam else HandPipeline(
         detector=detector, bridge=lk_bridge, tracker_factory=PalmTracker,
         depth_gate=depth_gate, median_depth=get_median_depth,
-        sample_palm_interior=(args.camera == "gemini305"),
+        sample_palm_interior=(args.camera == "gemini305" or d435i_rgb),
         project=project_pixel, infrared=ir_image)
     ctrl_thread = None
     timestamp_calibrator = CameraTimestampCalibrator(
         max_transport_s=runtime_config.camera_hw_max_transport_s)
     diag_recorder = None
-    if args.camera == 'gemini305' and runtime_config.diag_enable:
+    if (args.camera == 'gemini305' or d435i_rgb) and runtime_config.diag_enable:
         try:
             directory = Path(__file__).resolve().parent / 'logs'
             directory.mkdir(exist_ok=True)
@@ -558,12 +605,12 @@ def _run(resources):
             print(f"[诊断] 日志初始化失败，不影响控制: {exc}")
             diag_recorder = None
     feedback_sampler = None
-    feedback_hz = 2.0 if near_limit_home else runtime_config.diag_actual_feedback_hz
-    if args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i'):
-        feedback_hz = 5.0
-    if robot is not None and (args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i') or near_limit_home or ((diag_recorder is not None or live_publisher is not None) and feedback_hz > 0.0)):
+    # Every supported camera uses actual feedback for table and joint protection.
+    feedback_hz = 5.0
+    if robot is not None:
         cached = False
-        if args.camera == 'gemini305' and not near_limit_home and hasattr(robot, 'get_cached_feedback'):
+        if (args.camera in ('gemini305', 'd435i', 'webcam') and not near_limit_home
+                and hasattr(robot, 'get_cached_feedback')):
             try:
                 direct, _ = robot.get_paced_feedback(stop_ctrl)
                 actual, _, _ = robot.get_cached_feedback()
@@ -574,7 +621,7 @@ def _run(resources):
             except Exception as exc:
                 print(f'[反馈] HOME 缓存核对失败，使用 5 Hz 逐轴反馈：{exc}', flush=True)
         try:
-            paced = not cached and args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i')
+            paced = not cached
             feedback_sampler = ActualFeedbackSampler(
                 robot, hz=feedback_hz, cached=cached, paced=paced,
                 log_velocity=args.camera == 'gemini305' and diag_recorder is not None,
@@ -621,16 +668,27 @@ def _run(resources):
             compute_tcp_fk_and_jacobian=compute_tcp_fk_and_jacobian,
             pause_outside_workspace=pause_runtime_workspace,
             apply_stationary_joint_hold=apply_stationary_joint_hold,
-            table_safety_enabled=(args.camera in ('gemini2', 'gemini305', 'gemini336', 'd435i')),
+            table_safety_enabled=True,
             gripper_bounds=(gripper_closed_deg, gripper_open_deg),
             owner_gripper=gripper_mapper if observation.guard_pinch else None,
             gripper_move_threshold=move_speed_thresh,
             allow_new_palm_position=(args.camera == "gemini305"),
-            stabilize_palm=(args.camera == "gemini305"),
+            confirm_palm_return=d435i,
+            smooth_trajectory=d435i,
+            wrist_rings=HandRings() if d435i else None,
+            stabilize_palm=(args.camera == "gemini305" or d435i_rgb),
+            planar=PlanarFollower(gripper_mapper if grasp_on else None, ready_path=web_ready_path,
+                                  image_size=(cam.width, cam.height)) if webcam else None,
+            gesture_gripper=gripper_mapper if grasp_on and follow_enabled else None,
+            palm_stop_transport_s=(fcfg.get("palm_stop_transport_ms", 0.) * .001
+                                   if args.camera == "gemini305" and camera_fps == 60 else 0.),
             boundary_home_speed=min(args.home_speed, 15.) if args.camera == 'gemini305' else 0.,
             phase_telemetry=resources.phase_telemetry,
         )
         servo_settings = ServoSettings.from_configuration(runtime_config)
+        if d435i or webcam:
+            robot.command_period = servo_settings.ctrl_rate
+        print(f'[伺服] 运动控制目标 {1 / servo_settings.ctrl_rate:g} Hz', flush=True)
         if resources.phase_telemetry is not None:
             resources.phase_telemetry.set_phase(None)
         ctrl_thread = threading.Thread(
@@ -644,15 +702,17 @@ def _run(resources):
             except OSError as exc:
                 print(f'[网页] 无法发布就绪状态：{exc}', flush=True)
 
-    run_vision(VisionContext(
+    vision_context = VisionContext(
         options=VisionOptions(
             headless=args.headless, web_control=args.web_control, no_arm=args.no_arm,
             follow_enabled=follow_enabled, gripper_enabled=grasp_cfg['gripper']['enabled'],
             infrared=ir_image, desired_u=desired_u, desired_v=desired_v,
             move_speed_threshold=move_speed_thresh,
             camera_hw_timestamp=runtime_config.camera_hw_timestamp_enable,
+            wrist_rings=d435i,
             depth_filter_cutoff=runtime_config.depth_oe_min_cutoff,
-            depth_filter_beta=runtime_config.depth_oe_beta, stabilize_preview=args.camera == 'gemini305'),
+            depth_filter_beta=runtime_config.depth_oe_beta, stabilize_preview=args.camera == 'gemini305' or d435i_rgb,
+            camera_paced=args.camera == 'gemini305' or d435i_rgb),
         camera_session=camera_session,
         control_status=control_status,
         draw_landmarks=draw_landmarks,
@@ -670,9 +730,14 @@ def _run(resources):
         pause_tracking=pause_tracking,
         web_shutdown_requested=web_shutdown_requested,
         one_euro_filter=OneEuroFilter,
-        startup_gate=OpenPalmStartGate() if follow_enabled and robot is not None else None,
+        startup_gate=OpenPalmStartGate() if follow_enabled and robot is not None and not webcam else None,
         request_start=lambda: web_commands.put('gesture'),
-    ))
+        ring_guide=ring_guide,
+    )
+    if webcam:
+        run_webcam_vision(vision_context)
+    else:
+        run_vision(vision_context)
 
 
 if __name__ == "__main__":

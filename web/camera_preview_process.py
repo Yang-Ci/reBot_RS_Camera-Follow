@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone Gemini camera preview. Never opens the robot or CAN."""
+"""Standalone camera preview. Never opens the robot or CAN."""
 import json
 import signal
 import sys
@@ -34,9 +34,13 @@ def main():
                     result.append({'name': name, 'serial': device.get_info(rs.camera_info.serial_number), 'model': 'd435i'})
         except (ImportError, RuntimeError):
             pass
+        from robot_follow.hardware.webcam import list_webcams
+        result.extend(list_webcams())
         print('CAMERA_LIST=' + json.dumps(result), flush=True)
         return
     from web_camera_preview import CameraPreviewWriter
+    from robot_follow.hardware.camera import stream_options
+    from robot_follow.presentation.hand_rings import RingGuide
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
@@ -46,17 +50,22 @@ def main():
         model = sys.argv[4] if len(sys.argv) > 4 else 'gemini336'
         if model == 'd435i':
             from realsense_camera import RealSenseCamera
-            camera = RealSenseCamera(fps=30, serial=sys.argv[2])
+            camera = RealSenseCamera(serial=sys.argv[2], **stream_options(model, 30))
+        elif model == 'webcam':
+            from robot_follow.hardware.webcam import WebcamCamera
+            camera = WebcamCamera(serial=sys.argv[2])
         elif model in ('gemini2', 'gemini305', 'gemini336'):
             from gemini2_camera import Gemini2Camera
-            camera = Gemini2Camera(fps=30, serial=sys.argv[2])
+            fps = 60 if model == 'gemini305' else 30
+            camera = Gemini2Camera(serial=sys.argv[2], **stream_options(model, fps))
             from robot_follow.perception.calibration import verify_orbbec_camera
             verify_orbbec_camera(camera, model, None, require_calibration=False)
             if model == 'gemini2' and ('gemini 2' not in camera.device_name.lower() or 'gemini 305' in camera.device_name.lower() or 'gemini 336' in camera.device_name.lower()):
                 raise ValueError('所选设备不是 Gemini 2')
         else:
             raise ValueError('不支持的相机型号')
-        writer = CameraPreviewWriter(sys.argv[3], stabilize=model == 'gemini305')
+        writer = CameraPreviewWriter(sys.argv[3], stabilize=model in ('gemini305', 'd435i'),
+                                     rgb_only=model == 'webcam', ring_guide=RingGuide.for_camera(model, camera))
         while not stop.is_set():
             color, depth, scale = camera.get_frames()
             if color is not None:

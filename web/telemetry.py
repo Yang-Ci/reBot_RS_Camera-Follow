@@ -5,6 +5,8 @@ import json
 import math
 import time
 
+from robot_follow.configuration.joint_coordinates import load_joint_config
+
 
 def read_latest_state(project, controller):
     try:
@@ -58,6 +60,22 @@ def gripper_open_fraction(row):
         return None
 
 
+def palm_distance_cm(row, age):
+    """Display fresh measured depth only. Never show frozen or predicted range."""
+    if (row.get('visible') != '1' or row.get('frozen') != '0'
+            or row.get('obs_bridged') != '0' or row.get('obs_stale') != '0'
+            or row.get('hand_source') != 'rgb'):
+        return None
+    try:
+        depth = float(row['obs_z'])
+        measurement_age = float(row['obs_age_ms']) / 1000. + age
+        if math.isfinite(depth) and depth > 0. and 0. <= measurement_age <= .20:
+            return round(depth * 100., 1)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
 def state_from_row(project, row, age):
     """Translate either a live sample or a historical CSV row for the UI."""
     try:
@@ -78,6 +96,13 @@ def state_from_row(project, row, age):
         following = row.get('following') == '1'
         phase = row.get('phase', '')
         hand = {k: row.get(k, '') for k in ('hand_mode', 'motion_mode', 'hand_source', 'depth_status', 'depth_source')}
+        hand['solo_follow'] = row.get('solo_follow') == '1'
+        hand['in_deadband'] = row.get('in_deadband') == '1'
+        hand['palm_distance_cm'] = palm_distance_cm(row, age)
+        try:
+            hand['recentering'] = following and age <= .2 and float(row.get('ring_edge') or 0.) >= .5
+        except (ValueError, TypeError):
+            hand['recentering'] = False
         gripper = gripper_open_fraction(row)
         # Older logs did not include q_cmd_valid; active control was their only
         # command-validity indication. An explicit zero must never be overridden.
@@ -94,7 +119,7 @@ def state_from_row(project, row, age):
         if not all(math.isfinite(q) for q in joints):
             raise ValueError('nonfinite joints')
         try:
-            offsets = json.loads((project / 'config/joint_offset.json').read_text())['joint_offset_rad']
+            offsets = load_joint_config(project)['joint_offset_rad']
             if len(offsets) != 6 or not all(math.isfinite(float(x)) for x in offsets):
                 raise ValueError('invalid offsets')
             model_joints = [q + float(offset) for q, offset in zip(joints, offsets)]

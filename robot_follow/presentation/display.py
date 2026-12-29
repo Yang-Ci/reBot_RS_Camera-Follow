@@ -7,6 +7,7 @@ import time
 import cv2
 import numpy as np
 
+from robot_follow.presentation.hand_rings import RING_STATES
 from robot_follow.presentation.stabilization import PreviewStabilizer
 
 
@@ -29,6 +30,8 @@ class DisplayFrame:
     following: bool
     status: dict
     fps: float
+    ring_guide: Any = None
+    palm_pixel: tuple | None = None
 
 
 class VisionDisplay:
@@ -50,7 +53,10 @@ class VisionDisplay:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 165, 255), 1)
         if frame.landmarks is not None:
             self.draw_landmarks(display, frame.landmarks)
-        self.draw_palm(display, frame.track, frame.desired_u, frame.desired_v)
+        if frame.ring_guide is None:
+            self.draw_palm(display, frame.track, frame.desired_u, frame.desired_v)
+        else:
+            frame.ring_guide.draw(display, palm=frame.palm_pixel)
         if frame.pinch_points is not None:
             p1, p2 = frame.pinch_points
             cv2.line(display, p1, p2, (255, 0, 255), 3)
@@ -70,6 +76,9 @@ class VisionDisplay:
             state = 'VISION ONLY (--no-arm)'
         elif not frame.follow_enabled:
             state = 'GRASP ONLY (arm holding)'
+        elif frame.ring_guide is not None:
+            state = (RING_STATES.get(frame.status.get('motion_mode'), 'FOLLOWING')
+                     if frame.following else 'PAUSED (R to start)')
         else:
             state = ('FOLLOWING' if frame.following and frame.status['active'] else
                      'HOLD (hand lost)' if frame.following else 'IDLE (press g/space)')

@@ -66,6 +66,44 @@ class HandPipelineTests(unittest.TestCase):
             self.assertIsNot(tracker, self.pipeline.tracker)
             self.assertEqual(frame.track['z3d'], .4)
 
+    def test_only_remaining_hand_gets_its_own_tracker_and_depth_immediately(self):
+        from robot_follow.perception.palm_identity import Palm, PalmIdentity
+
+        self.gate.direct_palm_depth = True
+        identity = self.detector.identity = PalmIdentity()
+        def detect(image, *, depth, scale, now):
+            a = Palm(0, np.array([.3, .4]), .16, 'Right', .35)
+            b = Palm(1, np.array([.7, .4]), .11, 'Left', .55)
+            palms = [a] if now < 1.04 else [a, b] if now < 1.08 else [b]
+            self.detector.detected_count = len(palms)
+            index = identity.select(palms, len(palms), now)
+            if index is None:
+                return None, None, None
+            return identity.target.xy[0]*640, 256, object()
+
+        self.detector.detect.side_effect = detect
+        self.bridge.update.side_effect = lambda img, uv: (*uv, 'det') if uv else (None, None, None)
+        self.pipeline.median_depth = lambda *a, **kw: identity.target.depth
+        first = self.pipeline.process(self.image, None, .001, 1.)
+        self.assertEqual(first.track['z3d'], .35)
+        pair = self.pipeline.process(self.image, None, .001, 1.04)
+        self.assertEqual(pair.track['other_palm'].side, 'Left')
+        old = self.pipeline.tracker
+        sole = self.pipeline.process(self.image, None, .001, 1.08)
+        self.assertIsNot(self.pipeline.tracker, old)
+        self.bridge.reset.assert_called_once()
+        self.assertEqual(sole.track['measured_palm'].side, 'Left')
+        self.assertTrue(sole.track['measured_palm'].solo)
+        self.assertIsNone(sole.track['other_palm'])
+        self.assertFalse(sole.track['z3d_frozen'])
+        self.assertAlmostEqual(sole.track['z3d'], .55)
+        self.assertAlmostEqual(sole.track['measured_point'][2], .55)
+        self.assertAlmostEqual(sole.track['u'], .7*640)
+        current = self.pipeline.tracker
+        self.pipeline.process(self.image, None, .001, 1.12)
+        self.assertIs(self.pipeline.tracker, current)
+        self.bridge.reset.assert_called_once()
+
     def test_supported_depth_can_recover_beyond_single_pixel_range(self):
         self.pipeline.sample_palm_interior = True
         self.pipeline.median_depth = get_median_depth

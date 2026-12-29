@@ -1,0 +1,29 @@
+# D435i RGB 848×480 @ 30 Hz，保留深度和水平半径保护。
+# 大偏移时快速回中。靠近圈心时恢复原平滑和限速，不使用深度速度前馈。
+follow:
+  distance: 0.50
+  gain_x: 2.5
+  gain: 3.5
+  max_vel: 0.70
+  max_vel_joint: 1.40
+  position_deadband: 0.014
+  deadband_hysteresis: 1.5
+  vel_feedforward: 0.0
+  ff_max_vel: 0.32
+  smooth_alpha: 0.44
+  max_accel: 2.1
+  reversal_accel_boost: 1.0
+  reversal_residual_scale: 1.0
+  kf_lead_ms: 0.0
+  kf_lead_max_ms: 0.0
+  hybrid_max_frames: 4
+  lost_hold_s: 0.15
+  coast_window_s: 0.06
+  coast_max_vel: 0.12
+  damping_base: 0.018
+  stationary_joint_hold: false
+
+workspace:
+  # 负 Y 下限与通用水平半径对齐，取消 -10 cm 处的独立减速线。
+  # 接近圆弧时只限制向外速度，允许沿边移动和向内返回。
+  min: [-0.40, -0.42, 0.03]

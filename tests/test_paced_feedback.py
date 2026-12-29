@@ -38,12 +38,21 @@ class PacedFeedbackTests(unittest.TestCase):
         for i, motor in enumerate(motors):
             motor.get_state_snapshot.return_value = types.SimpleNamespace(
                 feedback_age_s=.004, state=types.SimpleNamespace(pos=i/10, vel=-i/8))
+        # get_state_snapshot() on the installed binding leaves fault_code at zero.
+        motors[4].get_state.return_value = types.SimpleNamespace(
+            fault_code=4, status_code=2, torq=-.25, t_mos=37.)
         adapter = module.RebotAdapter.__new__(module.RebotAdapter)
         adapter.io = types.SimpleNamespace(arm=types.SimpleNamespace(motors=motors))
         adapter.get_command_pos = lambda: np.zeros(6)
         sampler = ActualFeedbackSampler(adapter, hz=100, cached=True, log_velocity=True)
         self.assertTrue(sampler.sample_once())
         sample = sampler.snapshot()
+        self.assertEqual(sample['j5_fault_code'], 4)
+        self.assertEqual(sample['j5_status_code'], 2)
+        self.assertEqual(sample['j5_torque_nm'], -.25)
+        self.assertEqual(sample['j5_mos_c'], 37.)
+        motors[4].request_feedback.assert_not_called()
+        motors[4].get_state.side_effect = RuntimeError('cache unavailable')
         np.testing.assert_allclose(sample['actual'], np.arange(6)/10)
         np.testing.assert_allclose(sample['motor_velocity'], -np.arange(6)/8)
         for motor in motors[:6]:
@@ -52,6 +61,7 @@ class PacedFeedbackTests(unittest.TestCase):
         motors[3].get_state_snapshot.return_value.state.vel = float('nan')
         self.assertTrue(sampler.sample_once())
         self.assertNotIn('motor_velocity', sampler.snapshot())
+        self.assertNotIn('j5_fault_code', sampler.snapshot())
 
     def test_slow_sweep_keeps_five_hz_and_ages_from_start(self):
         robot = types.SimpleNamespace(get_paced_feedback=lambda stop: (np.zeros(6), np.zeros(6)))

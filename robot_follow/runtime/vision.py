@@ -2,6 +2,7 @@
 
 import json
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -15,6 +16,7 @@ from robot_follow.runtime.control import RunControl
 from robot_follow.runtime.observation import TargetObservation
 from robot_follow.control.gripper import GripperMapper
 from robot_follow.hardware.camera import CameraSession
+from robot_follow.perception.scheduling import vision_cores
 from robot_follow.perception.pipeline import HandPipeline
 from robot_follow.perception.depth_diagnostics import DepthDiagnostics
 from robot_follow.perception.start_gesture import is_open_palm
@@ -36,6 +38,8 @@ class VisionOptions:
     depth_filter_cutoff: float
     depth_filter_beta: float
     stabilize_preview: bool = False
+    camera_paced: bool = False
+    wrist_rings: bool = False
 
 
 @dataclass
@@ -61,10 +65,18 @@ class VisionContext:
     one_euro_filter: Callable
     startup_gate: Any = None
     request_start: Callable | None = None
+    ring_guide: Any = None
 
 
 def run_vision(context: VisionContext):
-    record_status = context.hand_pipeline.sample_palm_interior
+    backend = getattr(getattr(context.hand_pipeline, 'detector', None), 'backend', '')
+    prefer_fast_cores = backend == 'gpu' or (context.options.wrist_rings and backend == 'cpu')
+    with vision_cores(context.options.camera_paced and prefer_fast_cores):
+        _run_vision(context, backend)
+
+
+def _run_vision(context: VisionContext, backend: str):
+    record_status = context.hand_pipeline.sample_palm_interior or context.ring_guide is not None
     vision_display = VisionDisplay(context.draw_palm, context.draw_landmarks,
                                    stabilize=context.options.stabilize_preview and not context.options.headless)
     if not context.options.headless:
@@ -73,7 +85,8 @@ def run_vision(context: VisionContext):
         cv2.resizeWindow('Palm Follow + Grasp', 640, 480)
 
     fps = 0.0
-    t_prev_frame = time.time()
+    completions = deque()
+    recorder = context.resources.frame_recorder if record_status else None
     ms_grab = 0.0   # get_frames 耗时 EMA (ms)
     ms_det = 0.0    # 手掌识别耗时 EMA (ms)
     camera_timestamp_warned = False
@@ -112,11 +125,13 @@ def run_vision(context: VisionContext):
                 # 不能把最后一次 visible=True 永久留在共享状态中。
                 with context.lock:
                     context.observation.visible = False
+                    context.run_control.clear_empty_scene()
                     if context.observation.guard_pinch:
                         context.observation.publish_pinch(None)
                     if record_status:
                         context.observation.frame_fields = dict(context.observation.frame_fields,
-                            hand_mode='missing', hand_source='none', depth_source='', depth_status='相机无帧')
+                            hand_mode='missing', hand_source='none', detected_hands=0,
+                            depth_source='', depth_status='相机无帧')
                 # 无帧分支（USB 抖动/超时）：必须继续泵 GUI 事件，
                 # 否则 waitKey 长期不执行，窗口被系统判"未响应"（卡死）
                 if not context.options.headless:
@@ -134,26 +149,21 @@ def run_vision(context: VisionContext):
                     last_frame_time = time.time()
                 continue
             last_frame_time = time.time()
-            if context.preview_writer is not None:
-                try:
-                    context.preview_writer.submit(color_image, depth_raw, depth_scale)
-                except Exception as exc:
-                    print(f'[网页相机] 预览帧不可用: {exc}', flush=True)
-                    context.preview_writer.close()
-                    context.preview_writer = None
-                    context.resources.preview_writer = None
-
-            # 帧率统计（EMA）
-            t_now = time.time()
-            if t_now > t_prev_frame:
-                fps = 0.2 * (1.0 / (t_now - t_prev_frame)) + 0.8 * fps
-            t_prev_frame = t_now
-
             with context.lock:
                 recovery_palm = context.observation.recovery_palm if context.run_control.following else None
                 recovery_rival = context.observation.recovery_rival
+                keep_owner = context.options.wrist_rings and context.run_control.following
             hand_frame = context.hand_pipeline.process(color_image, depth_raw, depth_scale,
+                                                       now=frame_obs_time if context.options.wrist_rings else None,
+                                                       keep_owner=keep_owner,
                                                        recovery_palm=recovery_palm, recovery_rival=recovery_rival)
+            # Count completed inferences over elapsed time, including missed detections.
+            finished = hand_frame.detection_finished
+            completions.append(finished)
+            while len(completions) > 2 and completions[1] <= finished - 1.0:
+                completions.popleft()
+            if finished > completions[0]:
+                fps = (len(completions) - 1) / (finished - completions[0])
             track, landmarks = hand_frame.track, hand_frame.landmarks
             summary = depth_diagnostics.record(track, time.monotonic(), target_wait=hand_frame.target_wait)
             if summary:
@@ -168,37 +178,51 @@ def run_vision(context: VisionContext):
                 pinch_px, p1, p2 = context.pinch_distance_px(landmarks, color_image.shape)
                 pinch_pts = (p1, p2) if p1 is not None else None
                 pinch_sample = (frame_obs_time, hand_frame.palm, pinch_px, landmarks, hand_frame.world_landmarks)
-            target_publish_time = time.monotonic()
             with context.lock:
+                target_publish_time = time.monotonic()
+                post_ms = (time.perf_counter() - finished) * 1000
                 context.observation.publish(track, observed_at=frame_obs_time,
                                     arrived_at=frame_arrival_time,
                                     published_at=target_publish_time,
                                     hardware_time=frame_hw_time, ambiguous_palms=hand_frame.ambiguous_palms)
+                if context.options.wrist_rings and context.robot is not None:
+                    context.run_control.observe_hands(hand_frame.detected_hands, frame_obs_time,
+                                                      target_publish_time)
                 if context.observation.guard_pinch:
                     context.observation.publish_pinch(pinch_sample if context.run_control.following else None)
                 if record_status:
                     source = 'lk' if context.observation.bridged else 'rgb' if hand_frame.pixel is not None else 'none'
-                    context.observation.record_frame(track, source, target_wait=hand_frame.target_wait)
-                    if context.resources.frame_recorder is not None:
+                    context.observation.record_frame(track, source, target_wait=hand_frame.target_wait,
+                                                     detected_hands=hand_frame.detected_hands)
+                    if recorder is not None:
+                        frame_fields = dict(context.observation.frame_fields)
                         u, v = hand_frame.pixel or ('', '')
                         status = context.control_status
                         following = context.run_control.following
                         mode = ('home' if context.run_control.returning_home else
                                 status.get('motion_mode', 'hold') if following else 'paused')
-                        context.resources.frame_recorder.log({
-                            **context.observation.frame_fields, 'obs_time': frame_obs_time, 'u': u, 'v': v,
-                            'detected_hands': hand_frame.detected_hands, 'identity_state': hand_frame.identity_state,
-                            'candidate_palms': json.dumps([
-                                dict(index=p.index, x=float(p.xy[0]), y=float(p.xy[1]), span=float(p.span),
-                                     side='' if p.inferred_side else p.side, depth_m=float(p.depth))
-                                for p in hand_frame.candidates], separators=(',', ':')),
-                            'selected_index': hand_frame.palm.index if hand_frame.palm is not None else '',
-                            'visual_track': hand_frame.palm.track_number if hand_frame.palm is not None else '',
-                            'depth_center_m': track.get('depth_center_m', '') if track else '',
-                            'depth_raw_m': track.get('depth_raw_m', '') if track else '',
-                            'following': int(following), 'motion_at_capture': 'no_arm' if context.robot is None else mode,
-                            'motion_detail': status.get('error', ''),
-                        })
+                        motion_detail = status.get('error', '')
+
+            # Candidate serialization and recorder queueing must not block the servo lock.
+            if recorder is not None:
+                recorder.log({
+                    **frame_fields, 'obs_time': frame_obs_time, 'u': u, 'v': v,
+                    'detected_hands': hand_frame.detected_hands, 'identity_state': hand_frame.identity_state,
+                    'candidate_palms': json.dumps([
+                        dict(index=p.index, x=float(p.xy[0]), y=float(p.xy[1]), span=float(p.span),
+                             side='' if p.inferred_side else p.side, depth_m=float(p.depth))
+                        for p in hand_frame.candidates], separators=(',', ':')),
+                    'selected_index': hand_frame.palm.index if hand_frame.palm is not None else '',
+                    'visual_track': hand_frame.palm.track_number if hand_frame.palm is not None else '',
+                    'depth_center_m': track.get('depth_center_m', '') if track else '',
+                    'depth_raw_m': track.get('depth_raw_m', '') if track else '',
+                    'following': int(following), 'motion_at_capture': 'no_arm' if context.robot is None else mode,
+                    'motion_detail': motion_detail,
+                    'backend': backend, 'vision_fps': round(fps, 2),
+                    'grab_ms': round((_t1 - _t0) * 1000, 3),
+                    'detect_ms': round((finished - _t1) * 1000, 3),
+                    'post_ms': round(post_ms, 3),
+                })
 
             if context.startup_gate is not None and context.request_start is not None:
                 opened = is_open_palm(landmarks, color_image.shape[1], color_image.shape[0])
@@ -244,6 +268,19 @@ def run_vision(context: VisionContext):
                 else:
                     context.gripper_mapper.clear_observation()
 
+            palm_pixel = hand_frame.pixel if context.ring_guide is not None and landmarks is not None else None
+            if context.preview_writer is not None:
+                try:
+                    if context.ring_guide is not None:
+                        context.preview_writer.submit(color_image, depth_raw, depth_scale, palm_pixel=palm_pixel)
+                    else:
+                        context.preview_writer.submit(color_image, depth_raw, depth_scale)
+                except Exception as exc:
+                    print(f'[网页相机] 预览帧不可用: {exc}', flush=True)
+                    context.preview_writer.close()
+                    context.preview_writer = None
+                    context.resources.preview_writer = None
+
             # Display and logging consume snapshots, never hardware interfaces.
             if time.time() - last_debug_at > 0.5:
                 last_debug_at = time.time()
@@ -273,7 +310,8 @@ def run_vision(context: VisionContext):
                     gripper_closed_deg=context.gripper_mapper.closed_deg, gripper_open_deg=context.gripper_mapper.open_deg,
                     gripper_deg=context.gripper_mapper.last_sent, gripper_frozen=context.gripper_mapper.frozen,
                     no_arm=context.options.no_arm, follow_enabled=context.options.follow_enabled,
-                    following=following, status=status, fps=fps))
+                    following=following, status=status, fps=fps,
+                    ring_guide=context.ring_guide, palm_pixel=palm_pixel))
                 if key == ord('q'):
                     context.run_control.quit_requested.set()
                 if key in (ord('r'), ord('R')) and context.request_start is not None:
@@ -285,8 +323,10 @@ def run_vision(context: VisionContext):
                         context.run_control.gesture_start_allowed = False
                 if key in (ord('g'), ord(' ')):
                     context.pause_tracking()
-            else:
-                time.sleep(0.005)   # headless：让出 CPU，等待键盘事件
+            elif not context.options.camera_paced:
+                # Gemini 305 already blocks on the next camera frame. Keep
+                # the no-frame backoff above, but don't delay a fresh frame.
+                time.sleep(0.005)
 
     except KeyboardInterrupt:
         print("\n程序被中断（Ctrl+C），走统一退出路径...")

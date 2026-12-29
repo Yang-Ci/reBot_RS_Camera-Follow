@@ -4,6 +4,7 @@ import time
 
 import numpy as np
 
+from robot_follow.control.j5 import J5Fault, J5TrackingGuard, check_j5_home
 from robot_follow.control.table_safety import MIN_JOINT6_HEIGHT_M, feedback_error
 
 
@@ -11,24 +12,60 @@ class CachedFeedbackGap(RuntimeError):
     """A missing or expired cached joint sample during a HOME return."""
 
 
-def workspace_braking(command, actual, velocity, settings):
-    """Scale outward motion approaching a face or the cylindrical soft wall."""
-    scale = 1.
-    trigger = ''
+def workspace_limits(command, actual, velocity, settings):
+    """Near each wall, bound only the outward normal component (world m/s).
+
+    Compute both feedback and command constraints from the original velocity.
+    Applying identical limits twice must not double the slowdown.
+    """
+    limits = []
+
+    def add(gap, normal):
+        outward = max(0., float(normal @ velocity))
+        # Taper over the last 45 mm and leave 3 mm at rest. Faster approaches
+        # also reserve 120 ms of travel. Inward and tangential motion are free.
+        if gap < max(.045, .003 + .12 * outward):
+            cap = max(0., gap - .003) * min(outward / .042, 1. / .12)
+            limits.append((normal, cap))
+
+    for i, axis in enumerate(np.eye(3)):
+        # A face at or beyond the cylinder cannot be reached independently.
+        # Braking there would incorrectly trim tangential motion around the rim.
+        if i == 2 or settings.workspace_min[i] > -settings.workspace_radius:
+            add(min(command[i], actual[i]) - settings.workspace_min[i], -axis)
+        if i == 2 or settings.workspace_max[i] < settings.workspace_radius:
+            add(settings.workspace_max[i] - max(command[i], actual[i]), axis)
     for pos in (command, actual):
-        radius = np.linalg.norm(pos[:2])
-        outward = np.dot(pos[:2], velocity[:2]) / radius if radius > 1e-6 else 0.
-        faces = [(settings.workspace_radius - radius, outward, '水平半径')]
-        for i, axis in enumerate('XYZ'):
-            faces.append((pos[i] - settings.workspace_min[i], -velocity[i], axis + '下限'))
-            faces.append((settings.workspace_max[i] - pos[i], velocity[i], axis + '上限'))
-        for gap, speed, face in faces:
-            if speed <= 1e-6 or gap >= .045:
-                continue
-            scale = min(scale, max(0., gap / .045))
-            if gap <= min(.022, max(.003, speed * .12)):
-                trigger = face
-    return scale, trigger
+        radius = math.hypot(pos[0], pos[1])
+        if radius > 1.e-9:
+            add(settings.workspace_radius - radius, np.array([pos[0], pos[1], 0.]) / radius)
+    return limits
+
+
+def project_velocity(velocity, limits):
+    """Project onto intersecting speed limits, including corners and radial walls."""
+    result = velocity.copy()
+    for _ in range(8):
+        changed = False
+        for normal, cap in limits:
+            excess = float(normal @ result) - cap
+            if excess > 1.e-9:
+                result -= normal * (excess / float(normal @ normal))
+                changed = True
+        if not changed:
+            return result
+    # Conflicting normals near a singularity must not allow an outward command.
+    if any(normal @ result > cap + 1.e-8 for normal, cap in limits):
+        result.fill(0.)
+    return result
+
+
+def constrain_joint_velocity(joint_velocity, jacobian, limits, max_speed):
+    """Damping and joint clipping can reintroduce outward motion after IK."""
+    rows = [(normal @ jacobian[:3], cap) for normal, cap in limits]
+    result = project_velocity(joint_velocity, rows)
+    # Uniform scaling preserves all the half-space constraints, unlike clipping.
+    return result * (max_speed / max(max_speed, float(np.max(np.abs(result)))))
 
 
 def check_return_position(p, lo, hi, radius, source):
@@ -66,6 +103,8 @@ def return_at_boundary(context, settings, reason):
         p, _, _ = context.compute_tcp_fk_and_jacobian(robot, q)
         return np.asarray(p)
 
+    j5_guard = J5TrackingGuard()
+
     def feedback():
         sampler = context.feedback_sampler
         if sampler is None:
@@ -73,7 +112,7 @@ def return_at_boundary(context, settings, reason):
         sample = sampler.snapshot()
         if sample is None and getattr(sampler, 'cached', False):
             raise CachedFeedbackGap('实际关节缓存缺失或过期')
-        fault = feedback_error(sample, time.monotonic())
+        fault = feedback_error(sample, time.monotonic(), j5_guard=j5_guard)
         if fault:
             raise RuntimeError(fault)
         return sample
@@ -201,8 +240,25 @@ def return_at_boundary(context, settings, reason):
                                                  if getattr(context.feedback_sampler, 'cached', False) else None),
                              actual_tolerance_deg=None,
                              require_exact_target=True, raise_on_timeout=True)
-        if guard():
-            raise InterruptedError('已取消返回 HOME')
+        # Require a sample acquired after the final command. Allow settling,
+        # but never advertise arrival based solely on the command trajectory.
+        finished = time.monotonic()
+        while True:
+            if cancelled():
+                raise InterruptedError('已取消返回 HOME')
+            sample = feedback()
+            check_return_position(position(sample['actual']), lo, hi, radius, '实测')
+            check_return_position(position(robot.get_command_pos()), lo, hi, radius, '指令')
+            if sample['time'] > finished:
+                try:
+                    check_j5_home(sample['actual'], goal)
+                    break
+                except J5Fault:
+                    if time.monotonic() - finished >= .5:
+                        raise
+            elif time.monotonic() - finished >= .5:
+                raise J5Fault('J5 返回 HOME 后无新反馈，禁止恢复跟随')
+            context.stop_ctrl.wait(.01)
 
     arrived = False
     try:
@@ -241,6 +297,9 @@ def return_at_boundary(context, settings, reason):
                     context.control_status['error'] = message
         arrived = True
         result = '已返回 HOME，张开手掌 1 秒或按 R 再次跟随'
+    except J5Fault:
+        # Let the servo failure path latch the fault, including manual starts.
+        raise
     except Exception as exc:
         result = f'边界返回 HOME 已暂停：{exc}'
     finally:
