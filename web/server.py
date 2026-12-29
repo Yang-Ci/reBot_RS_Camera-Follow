@@ -128,7 +128,11 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_error(404)
 
     def end_headers(self):
-        self.send_header('Cache-Control', 'no-store')
+        # Let the browser revalidate the large static meshes with Last-Modified.
+        # Camera frames, telemetry and configuration must never enter the cache.
+        model_asset = urlparse(getattr(self, 'path', '')).path.startswith(
+            ('/assets/description/rs-step/', '/assets/description/rs-cameras/'))
+        self.send_header('Cache-Control', 'no-cache' if model_asset else 'no-store')
         super().end_headers()
 
     def send_json(self, status, payload):
