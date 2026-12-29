@@ -25,12 +25,13 @@
   let zeroCalibration = null, previewZero = false;
   let initialHomeSelection = null;
   try { initialHomeSelection = localStorage.getItem('rebot_hand_home_profile') || ''; } catch (_) {}
-  let selectedCamera = null;
+  let selectedCamera = null, camerasScanned = false;
   function displayCamera() {
     const model = mode === 'camera' ? 'webcam' : selectedCamera;
-    const name = CAMERA_NAMES[model] || '未选相机';
-    put($('previewTitle'), name);
-    viewer.wrist(model === 'webcam' ? null : model);
+    const lens = camerasScanned ? RebotUI.wristModel(model, controllerState, telemetryOnline) : null;
+    put($('previewTitle'), CAMERA_NAMES[model] || '未选相机');
+    put($('modelHeading'), !model && lens ? '模型预览 · D435i' : '模型预览');
+    viewer.wrist(lens);
   }
   let simulationJoints = WebcamControl.middle.slice(), simulationTarget = simulationJoints.slice();
   const motionSmoother = new WebcamControl.MotionSmoother(simulationJoints);
@@ -144,7 +145,6 @@
     resetRealPreview();
     video.hidden = mode !== 'camera';
     $('realCameraImage').hidden = true;
-    displayCamera();
     put($('previewHint'), mode === 'camera' ? '摄像头未开启' : '等待真机启动');
     put($('previewStatus'), mode === 'camera' ? '未开启' : '等待真机启动');
     $('modeMonitor').setAttribute('aria-pressed', String(mode === 'monitor'));
@@ -502,6 +502,7 @@
     } catch (error) { speedPresets = null; robotMessage(error.message, true); updateRobotButtons(); }
   }
   function updateRobotButtons() {
+    displayCamera();
     const active = controllerState.running, ready = active && controllerState.ready && !controllerState.stopping;
     const gravityMode = active && controllerState.process_mode === 'gravity';
     const savingPose = controllerState.home_save?.state === 'returning';
@@ -738,12 +739,12 @@
     finally { robotActionPending = false; updateRobotButtons(); }
   }
   function updateSelectedCamera() {
+    camerasScanned = true;
     const previous = selectedCamera;
     const detected = $('robotCameraDevice').selectedOptions[0]?.dataset.model;
     const model = selectedCamera = CAMERA_NAMES[detected] ? detected : null;
     $('palmRingHelp').hidden = model !== 'webcam' && model !== 'd435i';
     $('d435iRange').hidden = $('d435iDistanceHint').hidden = model !== 'd435i';
-    displayCamera();
     const webcam = model === 'webcam';
     put($('ringOrigin'), webcam
       ? '圈心随末端指令位置移动。目标距起点最多 10 cm，角度按 60° 水平视场估算。'

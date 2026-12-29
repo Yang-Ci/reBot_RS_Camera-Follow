@@ -32,6 +32,21 @@ test('the standard gripper opens by default and the preview controls live outsid
   assert.doesNotMatch(html, /id="(?:robotMaxVel|webcamCustomSpeed)"/);
 });
 
+test('the D435i sample is visual only and yields to webcam, other devices and live state', () => {
+  const ui = vm.runInNewContext(web('ui.js') + '\nRebotUI', {document:{documentElement:{dataset:{}}}});
+  assert.equal(ui.wristModel(null, {}, false), 'd435i');
+  assert.equal(ui.motionPreset({d435i:{configured:{max_vel:.70}}}, null), null);
+  assert.equal(ui.wristModel(null, {running:true}, false), null);
+  assert.equal(ui.wristModel(null, {preview_running:true}, false), null);
+  assert.equal(ui.wristModel(null, {}, true), null);
+  for (const online of [false, true]) {
+    assert.equal(ui.wristModel('webcam', {}, online), null);
+    for (const camera of ['d435i', 'gemini305', 'gemini336', 'gemini2']) {
+      assert.equal(ui.wristModel(camera, {}, online), camera);
+    }
+  }
+});
+
 test('only D435i and Gemini 305 use the tuned D435i form values, with no offline fallback', () => {
   const ui = vm.runInNewContext(web('ui.js') + '\nRebotUI', {document:{documentElement:{dataset:{}}}});
   const presets = {
@@ -202,7 +217,7 @@ test('English covers the console, including labels, limits and composed feedback
   const translate = vm.runInNewContext(web('english.js') + '\nrebotEnglish');
   const labels = html.replace(/<[^>]+>/g, '\n').split('\n').map(line => line.trim());
   for (const [, value] of html.matchAll(/(?:aria-label|title|alt|placeholder)="([^"]+)"/g)) labels.push(value);
-  labels.push('J6 实测行程无效', '实际反馈 · 缺少零位修正，模型未更新', '温度预警 · J3 65.3°C');
+  labels.push('模型预览 · D435i', 'J6 实测行程无效', '实际反馈 · 缺少零位修正，模型未更新', '温度预警 · J3 65.3°C');
   for (const label of labels) assert.doesNotMatch(translate(label), /[\u3400-\u9fff]/, label);
 });
 

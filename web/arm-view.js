@@ -77,7 +77,8 @@ function createArmView() {
   }
   document.addEventListener('rebot-theme', applyTheme);
 
-  const views = {iso:[.83,.30], front:[0,.015], side:[Math.PI/2,.015], top:[0,Math.PI/2-.0001]};
+  // Show the front of the wrist camera as well as the arm in the initial pose.
+  const views = {iso:[1.22,.13], front:[0,.015], side:[Math.PI/2,.015], top:[0,Math.PI/2-.0001]};
   const target = new THREE.Vector3(.10,.25,0);
   let [azimuth, elevation] = views.iso;
   let distance = 1.55, dirty = true, autoFrame = true, currentView = 'iso';

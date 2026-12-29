@@ -10,6 +10,7 @@ const rebotEnglish = (() => {
     "隐藏面板": "Hide panel",
     "显示面板": "Show panel",
     "模型预览": "Model preview",
+    "模型预览 · D435i": "Model preview · D435i",
     "浅色": "Light",
     "深色": "Dark",
     "正在加载模型…": "Loading model…",

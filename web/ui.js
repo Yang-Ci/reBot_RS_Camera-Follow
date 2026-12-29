@@ -175,6 +175,15 @@ const RebotUI = (() => {
     applyLanguage();
     document.querySelectorAll('select').forEach(installPicker);
   }
+  // The sample wrist is an illustration only. Never use it for device selection
+  // or to infer a camera while showing live telemetry.
+  function wristModel(camera, controller, online) {
+    if (camera === 'webcam') return null;
+    if (camera) return camera;
+    if (controller.running || controller.preview_running || online) return null;
+    return 'd435i';
+  }
+
   // These are form defaults only. Keep the model-specific distance, FPS,
   // tracking algorithm and protections out of the shared motion preset.
   function motionPreset(data, model) {
@@ -189,5 +198,5 @@ const RebotUI = (() => {
     const settings = data[profile]?.[speed];
     return settings ? {speed, settings} : null;
   }
-  return {init, text, option, t, motionPreset};
+  return {init, text, option, t, wristModel, motionPreset};
 })();
