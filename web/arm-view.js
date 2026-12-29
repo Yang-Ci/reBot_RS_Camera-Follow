@@ -8,9 +8,9 @@ function createArmView() {
   try {
     renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
   } catch (_) {
-    status.textContent = 'WebGL 不可用，无法显示机械臂';
+    RebotUI.text(status, 'WebGL 不可用，无法显示机械臂');
     host.classList.add('unavailable');
-    document.querySelectorAll('[data-view], .view-tools button, .model-choice select').forEach(el => el.disabled = true);
+    document.querySelectorAll('[data-view], .view-tools button:not(#panelToggle), #modelVariant').forEach(el => el.disabled = true);
     return { sync() {}, wrist() {}, fit() {} };
   }
   renderer.outputEncoding = THREE.sRGBEncoding;
@@ -50,54 +50,60 @@ function createArmView() {
   // In metres, with heavier lines every 25 cm. Fade out before the horizon.
   const grid = new THREE.Mesh(new THREE.PlaneGeometry(5,5), new THREE.ShaderMaterial({
     extensions: { derivatives: true }, transparent: true, depthWrite: false,
+    uniforms: { gridColor: {value: new THREE.Color()} },
     vertexShader: 'varying vec2 p; void main(){ p=position.xy; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }',
     fragmentShader: `
       varying vec2 p;
+      uniform vec3 gridColor;
       float lines(vec2 x) {
         vec2 d=abs(fract(x-.5)-.5)/max(fwidth(x),vec2(.0001));
         return 1.-min(min(d.x,d.y),1.);
       }
       void main() {
         float a = (.135*lines(p*20.)+.12*lines(p*4.))*(1.-smoothstep(.19,1.22,length(p)));
-        gl_FragColor=vec4(.28,.38,.43,a);
+        gl_FragColor=vec4(gridColor,a);
       }`
   }));
   grid.rotation.x = -Math.PI/2;
   grid.position.y = -.001;
+  grid.visible = $('gridView').getAttribute('aria-pressed') === 'true';
   scene.add(grid);
+
+  function applyTheme() {
+    const dark = document.documentElement.dataset.theme === 'dark';
+    grid.material.uniforms.gridColor.value.setHex(dark ? 0x96b2ca : 0x536f80);
+    shadow.material.color.setHex(dark ? 0x060606 : 0xffffff);
+    changed();
+  }
+  document.addEventListener('rebot-theme', applyTheme);
 
   const views = {iso:[.83,.30], front:[0,.015], side:[Math.PI/2,.015], top:[0,Math.PI/2-.0001]};
   const target = new THREE.Vector3(.10,.25,0);
-  const directions = [new THREE.Vector3(1,0,0), new THREE.Vector3(0,0,-1), new THREE.Vector3(0,1,0)];
   let [azimuth, elevation] = views.iso;
   let distance = 1.55, dirty = true, autoFrame = true, currentView = 'iso';
   let arm = null, attachment = null, displayLens = null, pose = null, travel = null;
   const changed = () => { dirty = true; };
+  applyTheme();
   function positionCamera() {
     const radius = distance * Math.cos(elevation);
     camera.position.set(target.x + radius*Math.sin(azimuth), target.y + distance*Math.sin(elevation),
       target.z + radius*Math.cos(azimuth));
     camera.lookAt(target);
     camera.updateMatrixWorld();
-    directions.forEach((axis, i) => {
-      const dir = axis.clone().transformDirection(camera.matrixWorldInverse);
-      const line = $('axis' + i);
-      const x = 33 + 23*dir.x, y = 33 - 23*dir.y;
-      line.querySelector('line').setAttribute('x2', x);
-      line.querySelector('line').setAttribute('y2', y);
-      line.querySelector('text').setAttribute('x', 33 + 30*dir.x);
-      line.querySelector('text').setAttribute('y', 36 - 30*dir.y);
-      line.style.opacity = Math.hypot(dir.x, dir.y) > .24 ? '1' : '0';
-    });
     document.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-pressed', String(currentView === b.dataset.view)));
     changed();
   }
   function aimAtWrist(reorient) {
     const wrist = arm.links.gripper_end;
     wrist.updateWorldMatrix(true, false);
-    target.set(-.06, 0, .025).applyMatrix4(wrist.matrixWorld);
+    // With no camera mounted, look across both pads so closure is visible.
+    // Leave room for the camera body and lenses in the mounted view.
+    if (displayLens) target.set(-.06, 0, .025);
+    else target.set(-.043, 0, .01);
+    target.applyMatrix4(wrist.matrixWorld);
     if (reorient) {
-      const dir = new THREE.Vector3(1, -.64, .37).transformDirection(wrist.matrixWorld);
+      const dir = displayLens ? new THREE.Vector3(1, -.64, .37) : new THREE.Vector3(.32, -.115, 1);
+      dir.transformDirection(wrist.matrixWorld);
       azimuth = Math.atan2(dir.x,dir.z);
       elevation = Math.min(1.5,Math.max(-.08,Math.asin(dir.y)));
       distance = .39 * Math.max(1, 1.05/camera.aspect);
@@ -212,8 +218,7 @@ function createArmView() {
   };
 
   const paths = {
-    standard:'/assets/description/rs-step/urdf/ReBot_Arm_RS.urdf',
-    soft:'/assets/description/urdf/ReBot_Arm_RS_visual.urdf',
+    arm:'/assets/description/rs-step/urdf/ReBot_Arm_RS.urdf',
     d435i:'/model/d435i_level.urdf', gemini305:'/model/gemini305_centered.urdf',
     gemini336:'/model/gemini336_level.urdf', gemini2:'/model/gemini2_level.urdf'
   };
@@ -239,7 +244,7 @@ function createArmView() {
       const manager = new THREE.LoadingManager();
       let root;
       manager.onProgress = (_, count, total) => {
-        if (name === $('modelVariant').value && !arm) status.textContent = '加载模型 ' + count + ' / ' + total;
+        if (name === 'arm' && !arm) RebotUI.text(status, '加载模型 {0} / {1}', count, total);
       };
       manager.onError = url => reject(new Error('缺少模型资源 ' + url));
       manager.onLoad = () => {
@@ -273,49 +278,68 @@ function createArmView() {
     if (travel !== null) {
       arm.setJointValue('gripper_joint1',travel[0]);
       arm.setJointValue('gripper_joint2',travel[1]);
+      softKit?.updateContact();
     }
     if (currentView === 'wrist') aimAtWrist(false);
     changed();
   }
-  let version = 0;
+  let version = 0, softLoading = null, softKit = null;
   async function show() {
-    const request = ++version, name = $('modelVariant').value;
+    const request = ++version, soft = $('showSoft').checked;
     const lens = displayLens;
-    status.textContent = '加载模型…';
-    if (attachment) { attachment.parent?.remove(attachment); attachment = null; changed(); }
-    let model;
-    try { model = await load(name); }
-    catch (_) {
-      if (request === version) {
-        status.textContent = '模型加载失败，请检查资源或切换版本';
-        if (arm) { base.remove(arm); arm = null; changed(); }
+    if (!arm) {
+      RebotUI.text(status, '加载模型…');
+      try {
+        const model = await load('arm');
+        if (request !== version) return;
+        arm = model;
+        base.add(model);
+        applyPose();
+        if (autoFrame) fit();
+      } catch (_) {
+        if (request === version) RebotUI.text(status, '模型加载失败，请检查模型资源');
+        return;
       }
-      return;
+    }
+    let missingTips = false;
+    if (soft && !softKit) {
+      RebotUI.text(status, '加载柔性夹爪…');
+      try {
+        softLoading ??= loadSoftGripper(THREE, arm);
+        softKit = await softLoading;
+      } catch (_) {
+        softLoading = null;
+        if (request !== version) return;
+        missingTips = true;
+        $('showStandard').checked = true;
+      }
     }
     if (request !== version) return;
-    if (arm !== model) {
-      if (arm) base.remove(arm);
-      arm = model;
-      base.add(model);
-      applyPose();
-      if (autoFrame) fit();
+    softKit?.setEnabled(soft && !missingTips);
+    if (attachment && attachment.userData.lens !== lens) {
+      attachment.parent?.remove(attachment);
+      attachment = null;
     }
-    if (lens && paths[lens]) {
-      status.textContent = '加载腕部相机…';
+    changed();
+    if (autoFrame) fit();
+    if (lens && paths[lens] && !attachment) {
+      RebotUI.text(status, '加载腕部相机…');
       try {
         const next = await load(lens);
         if (request !== version) return;
         attachment = next;
+        attachment.userData.lens = lens;
         arm.links.gripper_end.add(next);
         if (autoFrame) fit();
         changed();
       } catch (_) {
-        if (request === version) status.textContent = '相机模型加载失败';
+        if (request === version) RebotUI.text(status, '相机模型加载失败');
         return;
       }
     }
     if (request !== version) return;
-    status.textContent = attachment?.userData.basicVisual ? '相机简化外观' : name === 'standard' ? 'Seeed · STEP' : '柔性夹爪 · 旧版';
+    RebotUI.text(status, missingTips ? '柔性夹爪加载失败，已显示标准夹爪'
+      : attachment?.userData.basicVisual ? '相机简化外观' : '');
   }
   $('modelVariant').addEventListener('change', show);
   show();

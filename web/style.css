@@ -1,279 +1,435 @@
 :root {
-  color-scheme: light;
-  --page:#eef1f2; --paper:#fff; --ink:#192724; --muted:#62716f; --line:#dde4e3;
-  --accent:#c3e841; --green:#365f17; --tint:#eff7dc; --warn:#a92d27;
-  --radius:15px; --gap:16px; --inset:21px; --header:72px;
-  font:14px/1.5 Inter, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
-  color:var(--ink); background:var(--page); font-variant-numeric:tabular-nums;
+  color-scheme:light;
+  --panel:#fff;
+  --surface:#f1f1f3;
+  --hover:#e7e7ea;
+  --ink:#1d1d1f;
+  --text:#333336;
+  --muted:#68686d;
+  --subtle:#7a7a80;
+  --line:#e6e6e9;
+  --border:#d5d5d9;
+  --green:#00743f;
+  --primary:#1d1d1f;
+  --primary-hover:#353538;
+  --primary-text:#fff;
+  --tint:#e7f5ec;
+  --warn:#b52e26;
+  --warn-bg:#fff0ed;
+  --amber:#87530e;
+  --amber-bg:#fff4da;
+  --view-center:#fdfdfd;
+  --view-edge:#f3f3f5;
+  --bar:#e1e1e5;
+  --selected:#fff;
+  --shadow:0 1px 3px #00000012, 0 0 0 .5px #00000008;
+  --inset:clamp(20px,2vw,32px);
+  --header:68px;
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
+  color:var(--ink);
+  background:var(--panel);
+  font-variant-numeric:tabular-nums;
+  accent-color:var(--green);
+}
+:root[data-theme=dark] {
+  color-scheme:dark;
+  --panel:#1c1c1e;
+  --surface:#2b2b2e;
+  --hover:#363639;
+  --ink:#f5f5f7;
+  --text:#e1e1e4;
+  --muted:#aaaab0;
+  --subtle:#929299;
+  --line:#333336;
+  --border:#48484d;
+  --green:#67d79d;
+  --primary:#f5f5f7;
+  --primary-hover:#dedee2;
+  --primary-text:#1d1d1f;
+  --tint:#1b392c;
+  --warn:#ff998d;
+  --warn-bg:#432929;
+  --amber:#ffd083;
+  --amber-bg:#3f301d;
+  --view-center:#303033;
+  --view-edge:#171719;
+  --bar:#424246;
+  --selected:#49494d;
+  --shadow:0 1px 3px #0002, 0 0 0 .5px #ffffff0a;
 }
 * {box-sizing:border-box}
-body,h1,h2,h3,h4,p,dl,dd {margin:0}
+body,h1,h2,p,dl,dd {margin:0}
 [hidden] {display:none !important}
-button,select,input {font:inherit; color:inherit}
-button,select,input:not([type=checkbox]) {border:1px solid #d6dedd; background:var(--paper); border-radius:8px; min-height:37px; padding:7px 11px; font-size:13px; min-width:0}
-button,select,summary,input[type=checkbox] {cursor:pointer}
-button {display:inline-flex; align-items:center; justify-content:center; gap:6px; font-weight:600; transition:background .14s,border-color .14s,color .14s}
-button:enabled:hover,select:enabled:hover {border-color:#96a6a0; background:#f5f8f6}
-button:enabled:active {background:#e5eddf}
-button:disabled,select:disabled,input:disabled {cursor:not-allowed; background:#f1f4f3; color:#87928f; border-color:#e5eae8; opacity:1}
-:focus-visible {outline:3px solid #408463; outline-offset:2px}
-.icon {width:18px; height:18px; stroke:currentColor; fill:none; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; flex:none}
-h2,h4 {display:flex; align-items:center; gap:9px; font-size:15px; line-height:1.4; font-weight:650}
-h2 .icon {color:#40514d}
-select,input:not([type=checkbox]) {display:block; width:100%; margin-top:6px}
-label {display:block; min-width:0; font-size:12px; font-weight:550; color:#465652}
-input[type=checkbox] {accent-color:#427327; flex:none; margin:2px 0 0; width:16px; height:16px}
-.top {height:var(--header); display:grid; grid-template-columns:1fr auto 1fr; align-items:center; padding:0 24px; gap:15px; background:var(--paper); border-bottom:1px solid var(--line)}
-.identity,.connection,.mode-switch,.stage-heading,.joint-heading,.camera-brief,.model-choice,.model-choice label,.views,.gesture-note {display:flex; align-items:center; gap:10px}
-.brand {width:38px; height:38px; flex:none}
-.identity b {letter-spacing:-1px; font-size:24px; font-weight:780; font-family:Arial, sans-serif}
-.identity span {background:var(--page); padding:3px 7px; border-radius:5px; font-size:11px; font-weight:650; letter-spacing:.4px; color:#465452}
-h1 {font-size:15px; border-left:1px solid var(--line); padding-left:14px; margin-left:4px; font-weight:550}
-.mode-switch,.views {gap:3px; border-radius:10px; padding:4px; background:#f0f3f2}
-.mode-switch button,.views button {background:transparent; border:1px solid transparent; border-radius:7px; font-size:13px; padding:6px 16px; min-height:33px; color:var(--muted)}
-.mode-switch button[aria-pressed=true],.views button[aria-pressed=true] {background:var(--paper); border-color:#dfe5e3; color:var(--ink); box-shadow:0 1px 3px #1d372313}
-.mode-switch button[aria-pressed=true] .icon {color:#527412}
-.connection {justify-self:end; font-size:13px; gap:9px; color:var(--muted)}
-#modeLabel {color:var(--ink); border-left:1px solid var(--line); padding-left:15px; margin-left:6px}
-#dot {width:8px; height:8px; border-radius:50%; background:#97a3a1; box-shadow:0 0 0 4px #98a5a31b}
-#dot.online {background:#499036; box-shadow:0 0 0 4px #67b44626}
-.shell {display:grid; grid-template-columns:minmax(0,1fr) clamp(348px,28vw,421px); gap:var(--gap); padding:var(--gap); height:calc(100vh - var(--header)); height:calc(100dvh - var(--header))}
-.viewport,.panel,.robot-controls,.stage {min-height:0; min-width:0}
-.viewport {display:grid; grid-template-rows:minmax(0,1fr) auto; gap:var(--gap)}
-.stage,.telemetry,.panel {border:1px solid #d9e1df; border-radius:var(--radius); background:var(--paper); box-shadow:0 2px 5px #20383005; overflow:hidden}
-.stage {position:relative; background:radial-gradient(ellipse at 47% 30%,#fff 0%,#f6f9f9 58%,#e6ecef 100%); isolation:isolate}
-#scene {position:absolute; inset:42px 0 51px; touch-action:none; cursor:grab; outline-offset:-4px}
+button,select,input {font:inherit; color:inherit; min-width:0; max-width:100%}
+button,select,input[type=number],#homeName {
+  background:var(--surface); border:1px solid transparent; border-radius:8px;
+  min-height:38px; padding:7px 11px; font-size:13px;
+}
+button,select,summary,input[type=checkbox],input[type=range] {cursor:pointer}
+button {display:inline-flex; align-items:center; justify-content:center; gap:7px; font-weight:500; transition:background .15s,color .15s}
+button:enabled:hover {background:var(--hover)}
+button:enabled:active {background:var(--line)}
+button:disabled,select:disabled,input:disabled {cursor:not-allowed; color:var(--subtle)}
+:focus-visible {outline:2px solid var(--green); outline-offset:2px}
+h2 {font-size:16px; line-height:1.4; font-weight:600; letter-spacing:-.02em}
+select,input[type=number],#homeName {display:block; width:100%; margin-top:6px}
+label {display:block; color:var(--text); min-width:0; font-size:13px}
+input[type=checkbox] {flex:none; margin:2px 0 0; width:16px; height:16px}
+input::placeholder {color:var(--subtle)}
+button.primary:enabled,#robotFollow:enabled {background:var(--primary); color:var(--primary-text)}
+button.primary:hover:enabled,#robotFollow:enabled:hover {background:var(--primary-hover)}
+
+/* Navigation */
+.top {
+  display:grid; grid-template-columns:1fr auto 1fr; align-items:center; height:var(--header);
+  padding-inline:var(--inset); gap:12px; background:var(--panel); border-bottom:1px solid var(--line);
+}
+.identity,.identity h1,.utilities,.connection,.mode-switch,.views,.view-tools,
+.joint-heading,.section-heading,.live-camera-heading {
+  display:flex; align-items:center; gap:10px; min-width:0;
+}
+.identity {gap:16px}
+/* The supplied square image has transparent margins around its 2:1 wordmark. */
+.brand {--logo:86px; display:grid; grid-template:100% / 100%; place-items:center; width:69px; height:42px; overflow:hidden; flex:none}
+.brand img,.brand::after {width:var(--logo); height:var(--logo); grid-area:1/1}
+/* Use the original alpha channel to lighten only the lower word on dark surfaces. */
+[data-theme=dark] .brand::after {
+  content:""; background:var(--ink); clip-path:inset(50% 0 0);
+  -webkit-mask:url("seeed-studio.png") center / contain no-repeat;
+  mask:url("seeed-studio.png") center / contain no-repeat;
+}
+.identity h1 {border-left:1px solid var(--border); padding-left:16px; gap:8px; line-height:24px; white-space:nowrap}
+.identity b {font:650 20px/24px "Segoe UI",sans-serif; letter-spacing:-.8px}
+.identity h1 span {font-size:13px; color:var(--muted); font-weight:500}
+.mode-switch {align-self:stretch; gap:clamp(18px,2.5vw,40px)}
+.mode-switch button,.views button,.view-tools button,.utilities button,.section-heading button {
+  border:0; background:none; color:var(--muted); padding:5px 9px; min-height:32px;
+}
+.mode-switch button {height:100%; padding-inline:1px; font-size:14px; border-radius:0; border-bottom:2px solid transparent}
+.mode-switch button:enabled:hover {background:transparent; color:var(--ink)}
+.mode-switch button[aria-pressed=true] {color:var(--ink); border-color:var(--ink); font-weight:600}
+.utilities {justify-self:end; gap:4px; margin-right:-8px}
+.connection {gap:7px; padding-right:17px; border-right:1px solid var(--line); margin-right:6px; color:var(--muted); font-size:12px}
+#dot.online {width:6px; height:6px; border-radius:50%; flex:none; background:var(--green)}
+.utilities button {color:var(--text); min-width:36px; font-size:13px}
+
+/* The toolbar and the canvas have separate rows, even on small screens. */
+.shell {
+  display:grid; grid-template-columns:minmax(0,1fr) clamp(300px,26vw,378px);
+  height:calc(100vh - var(--header)); height:calc(100dvh - var(--header));
+}
+.shell:has(.panel[hidden]) {grid-template-columns:minmax(0,1fr)}
+.viewport,.stage,.panel,.robot-controls {min-width:0; min-height:0}
+.viewport {
+  display:grid; grid-template-rows:minmax(0,1fr) auto;
+  background:radial-gradient(ellipse at 50% 43%,var(--view-center),var(--view-edge) 84%);
+}
+.stage {display:grid; grid-template-rows:auto minmax(0,1fr) auto}
+#scene {min-width:0; min-height:0; touch-action:none; cursor:grab; outline-offset:-4px; overflow:hidden}
 #scene:active {cursor:grabbing}
 #scene.unavailable {cursor:auto; touch-action:auto}
 #scene canvas {display:block; width:100%; height:100%}
-.stage-top {position:absolute; top:16px; left:var(--inset); right:var(--inset); display:flex; align-items:center; justify-content:space-between; pointer-events:none; gap:8px; z-index:1}
-#modelStatus {font-size:11px; letter-spacing:.25px; color:var(--muted); border-left:1px solid #d3dcda; padding-left:11px}
-.views,.view-tools {background:#ffffffed; border:1px solid #dbe2e1; padding:3px; gap:2px; box-shadow:0 2px 7px #30433d0a; pointer-events:auto}
-.views button {font-size:12px; padding:4px 12px; min-height:28px}
-.views button[aria-pressed=true] {color:white; background:#273533; border-color:transparent}
-.view-tools {position:absolute; top:48%; right:var(--inset); transform:translateY(-50%); display:grid; border-radius:10px}
-.view-tools button {padding:0; width:33px; min-height:33px; border:none; background:transparent; color:#495853}
-.view-tools [aria-pressed=true] {background:var(--tint); color:var(--green)}
-.view-tools button:hover:enabled {background:#e5ece8}
-.axes {position:absolute; left:var(--inset); bottom:73px; width:72px; height:72px; pointer-events:none}
-.axes line {stroke:currentColor; stroke-width:1.75}
-.axes text {fill:currentColor; text-anchor:middle; font:700 10px Arial,sans-serif}
-#axis0 {color:#ba4940} #axis1 {color:#44863e} #axis2 {color:#437eb4}
-.gesture-note {position:absolute; bottom:77px; right:var(--inset); font-size:11px; color:var(--muted); gap:5px; pointer-events:none}
-.gesture-note .icon {width:14px}
-.model-choice {position:absolute; inset:auto 0 0; justify-content:space-between; padding:11px var(--inset); background:#ffffffdb; border-top:1px solid var(--line)}
-.model-choice select {width:auto; min-height:30px; padding:4px 7px; margin:0; font-size:12px}
-.camera-brief {justify-content:flex-end; font-size:12px; color:var(--muted); gap:7px}
-.camera-brief strong {color:var(--ink); font-weight:550}
-.telemetry {padding:0 var(--inset) 19px}
-.state-row {display:grid; grid-template-columns:1.35fr 1fr 1fr 1fr; gap:12px; border-bottom:1px solid var(--line); padding:16px 0}
-.state-row div+div {border-left:1px solid var(--line); padding-left:clamp(12px,2vw,34px)}
-.state-row small {color:var(--muted); font-size:12px}
-.state-row strong {display:block; font-size:15px; font-weight:600; line-height:1.4; margin-top:4px; overflow-wrap:anywhere}
+.stage-top {display:flex; align-items:center; justify-content:space-between; gap:10px; padding:18px var(--inset) 0}
+#modelStatus {font-size:12px; color:var(--muted); text-align:center}
+#modelStatus:not(:empty) {padding:8px var(--inset)}
+.views,.view-tools {gap:2px}
+.views {background:color-mix(in srgb,var(--ink) 5%,transparent); padding:3px; border-radius:10px}
+.views button,.view-tools button {font-size:13px; border-radius:7px; min-height:30px; padding:4px clamp(8px,1vw,16px); white-space:nowrap}
+.views button[aria-pressed=true] {background:var(--selected); color:var(--ink); box-shadow:var(--shadow); font-weight:550}
+.view-tools {margin-right:-8px}
+.view-tools button {padding-inline:9px; min-width:30px}
+#zoomIn,#zoomOut {font:400 19px/1 "Segoe UI",sans-serif; padding-inline:5px}
+#gridView[aria-pressed=true] {color:var(--ink); background:var(--hover)}
+.telemetry {padding:0 var(--inset) 22px; border-top:1px solid var(--line); background:var(--panel)}
+.telemetry.empty {padding-bottom:18px; border:0; background:transparent}
+.telemetry.empty :is(.joint-list,h2) {display:none}
+.telemetry.empty .joint-heading {margin:0; justify-content:center}
+.state-row {display:grid; grid-template-columns:1.3fr 1.2fr 1fr 1fr; gap:12px; border-bottom:1px solid var(--line); padding:14px 0}
+.state-row small {font-size:12px; color:var(--muted)}
+.state-row strong {display:block; font-weight:550; line-height:1.4; font-size:14px; margin-top:3px; overflow-wrap:anywhere}
 #follow {color:var(--green)}
-.joint-heading {margin:15px 0 13px; justify-content:space-between; gap:8px}
+.joint-heading {margin:15px 0; justify-content:space-between}
 .joint-heading h2 {font-size:14px; flex:none}
-#source {color:var(--muted); font-size:12px; text-align:right}
-.joint-list {display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:clamp(12px,1.75vw,32px)}
-.joint {display:grid; grid-template-columns:auto 1fr; gap:7px 3px; align-items:baseline; font-family:ui-monospace,"SFMono-Regular",Consolas,monospace}
-.joint span {color:#62716f; font-size:12px}
-.joint b {font-size:15px; text-align:right; font-weight:550; font-variant-numeric:tabular-nums}
-.bar {position:relative; height:4px; border-radius:3px; grid-column:1/-1; grid-row:2; background:#e9eeeb; overflow:hidden}
-.bar::after {content:""; position:absolute; left:50%; top:0; height:100%; border-left:1px solid #a7b4ad}
-.bar i {position:absolute; top:0; left:50%; height:100%; border-radius:3px; background:#799c32}
-.panel,.robot-controls {display:flex; flex-direction:column}
-.robot-controls {flex:1}
-.settings-scroll,.camera-controls {min-height:0; flex:auto; overflow:auto; padding:0 var(--inset) var(--inset); scrollbar-width:thin; scrollbar-color:#ccd6d2 transparent; overscroll-behavior:contain}
-.settings-scroll>section {border-bottom:1px solid var(--line); padding:18px 0}
-.settings-scroll h2 {margin-bottom:13px}
-.panel p,.panel small,.panel label>span:not(.robot-confirm span) {font-size:12px; line-height:1.6; color:var(--muted); font-weight:400; overflow-wrap:anywhere}
-.panel p {margin-top:7px}
+#source {font-size:12px; color:var(--muted); text-align:right}
+.joint-list {display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:clamp(12px,1.6vw,30px)}
+.joint {display:grid; grid-template-columns:auto 1fr; gap:7px 3px; align-items:baseline}
+.joint span {color:var(--muted); font-size:12px}
+.joint b {font-size:14px; text-align:right; font-weight:550}
+.bar {position:relative; height:3px; border-radius:4px; grid-column:1/-1; grid-row:2; background:var(--bar); overflow:hidden}
+.bar::after {content:""; position:absolute; left:50%; height:100%; width:1px; background:var(--subtle); opacity:.45}
+.bar i {position:absolute; top:0; left:50%; height:100%; border-radius:4px; background:var(--green)}
+
+/* The inspector keeps device controls separate from the visual model. */
+.panel,.robot-controls,.camera-controls {display:flex; flex-direction:column}
+.panel {background:var(--panel); border-left:1px solid var(--line)}
+.robot-controls,.camera-controls {flex:1}
+.settings-scroll,.camera-controls,.dock {
+  min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin;
+  scrollbar-color:var(--border) transparent; padding:var(--inset);
+}
+.settings-scroll {flex:1; padding-top:20px}
+.section-heading,.live-camera-heading {justify-content:space-between; margin-bottom:14px}
+.section-heading button {font-size:13px; padding:5px 7px; color:var(--green)}
+#robotCameraRefresh {margin-right:-7px}
+#deviceSettings .section-heading {gap:4px}
+#robotCameraToggle {margin-left:auto}
+.panel p,.panel small {font-size:12px; line-height:1.6; color:var(--muted); overflow-wrap:anywhere}
+.panel p {margin-top:9px; text-wrap:pretty}
 .panel p:empty {display:none}
-.robot-camera-row,.robot-options,.pose-preview,.camera-actions,.home-joints,.robot-parameters,.home-angles {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px}
-.robot-camera-row {grid-template-columns:minmax(0,1fr) auto; margin:6px 0 10px}
-.robot-camera-row select {margin:0}
-#robotCameraToggle,.camera-actions button:first-child {width:100%; background:var(--ink); color:white; border-color:var(--ink)}
-#robotCameraToggle:disabled {background:#eff2f1; color:var(--muted); border-color:var(--line)}
-#robotCameraToggle:enabled:hover,.camera-actions button:first-child:enabled:hover {background:#364944}
-#robotCameraFpsLabel,.distance-heading,#webcamCustomSpeed,.robot-hold-setting {margin-top:12px}
-.distance-heading {display:flex; align-items:center; justify-content:space-between}
-.distance-heading span {font-size:12px; color:var(--muted)}
+.camera-empty {font-size:14px; color:var(--muted); padding-block:2px 11px}
+.live-camera-frame {
+  position:relative; display:grid; place-items:center; width:100%; aspect-ratio:16 / 10;
+  border-radius:9px; overflow:hidden; max-height:26vh; color:var(--muted); background:var(--surface);
+}
+#homeShortcut {margin-top:8px}
+.camera-empty:not([hidden])~#homeShortcut {margin-top:0}
+.running #deviceSettings .section-heading {display:none}
+.running #homeShortcut {margin-top:0}
+.running .motion {display:flex; flex-direction:column}
+.setting-row,summary {display:flex; align-items:center; gap:10px; min-height:46px; width:100%; padding:6px 0; font-size:14px; font-weight:400; color:var(--text)}
+.setting-row {min-height:52px; border-radius:0; border:0; justify-content:space-between; background:transparent}
+.setting-row>span:first-of-type {flex:none}
+#robotSpeed {font-weight:550; color:var(--ink)}
+#homeTarget {font-size:13px; color:var(--green); font-weight:500; margin-left:auto; text-overflow:ellipsis; white-space:nowrap; overflow:hidden}
+#homeShortcut:hover:enabled,summary:hover {background:transparent; color:var(--green)}
+summary {list-style:none; font-size:13px; font-weight:500}
+summary::-webkit-details-marker {display:none}
+summary::after,.picker-value::after {
+  content:""; width:6px; height:6px; flex:none; margin:-3px 5px 0 auto; color:var(--muted);
+  border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg);
+}
+details[open]>summary::after,.picker-value[aria-expanded=true]::after {transform:rotate(225deg); margin-top:3px}
+details[open]>summary {color:var(--green)}
+#moreSettings>summary {font-size:14px}
+.guide,#robotError,#homeEditor,#manualHome,#gravityTeaching,#jointLimits {border-top:1px solid var(--line); margin-top:12px}
+#robotError pre {font-size:12px; white-space:pre-wrap; overflow-wrap:anywhere}
+.robot-parameters,.home-joints,.home-angles,.pose-preview,.robot-actions {
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:9px; margin-top:12px;
+}
+.robot-parameters {grid-template-columns:repeat(2,minmax(0,1fr))}
+.robot-parameters label,.home-joints label {font-size:12px}
+.robot-parameters input[type=number],.home-joints input[type=number] {padding-inline:8px}
+.robot-hold-setting,.robot-confirm,.gravity-confirm,#d435iRange {margin-top:12px}
+.robot-confirm,.robot-hold-setting,.gravity-confirm {display:flex; align-items:flex-start; gap:9px}
+.robot-confirm,.gravity-confirm {font-size:12px}
+#d435iRange {padding-bottom:6px}
+.distance-heading {display:flex; justify-content:space-between; align-items:baseline; gap:6px; flex-wrap:wrap; margin-bottom:10px; color:var(--text)}
+.running #d435iRange {order:-1}
+body:not(.running) .measured,.running #distanceFov {display:none}
 #palmDistanceLive {color:var(--green)}
-.robot-parameters,.home-angles,.home-joints {grid-template-columns:repeat(3,minmax(0,1fr)); margin-top:9px}
-.robot-parameters label,.home-joints label {font-size:11px}
-.robot-parameters input,.home-joints input {padding-inline:6px}
-#webcamCustomSpeed {grid-template-columns:1fr}
-.home-angles {gap:6px 12px; font-size:12px}
-.home-angles div {display:flex; gap:4px; justify-content:space-between; flex-wrap:wrap}
-.home-angles dt {color:var(--muted)}
-.pose-preview {margin-top:9px}
-.pose-preview button[aria-pressed=true] {background:var(--tint); color:var(--green); border-color:#bdd79c}
-.home-settings label,.camera-controls label,.camera-actions,.home-settings button:not(.pose-preview button) {margin-top:10px}
-.home-settings button:not(.pose-preview button) {width:100%}
-#homeSave:enabled {background:var(--accent); border-color:transparent}
-summary {font-size:12px; font-weight:550; color:#485852; padding:5px 0}
-details {margin-top:9px}
-details[open] summary {margin-bottom:6px}
-#homeEditor,#moreSettings {margin-top:10px}
-#homeEditor[open],#moreSettings[open],.webcam-guide {border-left:2px solid #a5c655; padding-left:12px}
-#manualHome {border-block:1px solid var(--line); padding:6px 0 12px}
-.robot-confirm,.robot-hold-setting,.gravity-confirm {display:flex; align-items:flex-start; gap:8px}
-.robot-hold-setting small {display:block}
-.robot-confirm span {font-size:12px}
+.model-choice {margin-top:14px; padding-top:22px; border-top:1px solid var(--line)}
+.model-choice h2 {margin-bottom:16px}
+#gripPreview {display:flex; align-items:center; gap:14px; margin-top:16px; white-space:nowrap}
+#gripPreviewValue {appearance:none; flex:1; width:0; margin:0; height:26px; background:none; accent-color:var(--ink)}
+#gripPreviewValue::-webkit-slider-runnable-track {height:4px; border-radius:3px; background:var(--border)}
+#gripPreviewValue::-webkit-slider-thumb {
+  appearance:none; background:var(--ink); border-radius:50%; width:14px; height:14px; margin-top:-5px; box-shadow:var(--shadow);
+}
+#gripPreviewValue::-moz-range-track {height:4px; border-radius:3px; background:var(--border)}
+#gripPreviewValue::-moz-range-thumb {background:var(--ink); border:0; width:14px; height:14px; box-shadow:var(--shadow)}
+#gripPreviewLabel {min-width:36px; text-align:right; font-weight:500}
+
+/* Short, fixed choices use genuine radio groups, including keyboard navigation. */
+.segments {
+  display:grid; grid-auto-flow:column; grid-auto-columns:1fr; gap:2px; padding:3px; margin:0;
+  border:0; border-radius:9px; min-width:0; background:var(--surface);
+}
+.segments label {position:relative; display:block; margin:0}
+.segments input {position:absolute; opacity:0; margin:0; inset:0; width:100%; height:100%; cursor:pointer}
+.segments span {display:grid; place-items:center; white-space:nowrap; height:30px; border-radius:7px; color:var(--muted); font-size:13px}
+.segments input:enabled:hover + span {color:var(--ink)}
+.segments input:checked + span {color:var(--ink); background:var(--selected); box-shadow:var(--shadow); font-weight:550}
+.segments input:focus-visible + span {outline:2px solid var(--green); outline-offset:1px}
+.segments input:disabled {cursor:default}
+.segments input:disabled:not(:checked) + span {opacity:.65}
+.setting-row .segments {margin-left:auto; width:55%}
+#robotCameraFps span,#d435iDistance span {font-size:12px}
+
+/* Long device and profile names expand in place without covering the next row. */
+.picker-source,.picker-source[hidden]+.picker {display:none}
+.picker {margin-top:8px; min-width:0}
+.picker button {width:100%; justify-content:flex-start; gap:10px; text-align:left; overflow-wrap:anywhere}
+.picker button:disabled {color:var(--muted)}
+.picker-value {min-height:40px}
+.picker-value:disabled {cursor:default}
+.picker-value:disabled::after {display:none}
+.picker-list {margin-top:5px; max-height:190px; overflow:auto; scrollbar-width:thin; border:1px solid var(--line); border-radius:9px; padding:4px}
+.picker-list button {font-weight:400; background:transparent; border-radius:6px; padding:7px 8px}
+.picker-list [aria-pressed=true] {color:var(--green); background:var(--tint); font-weight:550}
+.picker-list button:focus-visible {outline-offset:-2px}
+#homePicker {margin-top:18px; font-size:13px; color:var(--text)}
+#cameraDevice+.picker {margin-top:0}
 .ring-legend {display:flex; flex-wrap:wrap; gap:10px; margin-top:12px}
 .ring-legend span {font-size:12px; display:flex; align-items:center; gap:5px}
-.ring-legend i {display:inline-block; width:13px; height:13px; border-radius:50%}
-.ring-outer {border:2px dashed #326eb4} .ring-inner {border:2px solid #12887c} .ring-legend i.ring-dot {width:8px; height:8px; background:#e8b422}
-#robotError pre {white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px}
-.dock {border-top:1px solid var(--line); padding:15px var(--inset); box-shadow:0 -5px 15px #1a302308; background:var(--paper); flex:none; max-height:50%; overflow:auto}
-#robotStart {width:100%; margin-top:11px; min-height:41px; color:#253214; background:var(--accent); border-color:#b8dc42; font-size:14px}
-#robotStart:disabled {background:#ecf0e7; border-color:#e4e9df; color:#7f8b77}
-#robotStart:hover:enabled,#homeSave:hover:enabled {background:#badd3b}
-#robotStartReason {text-align:center; font-size:11px}
-.robot-actions {display:grid; grid-template-columns:1fr 1fr 1fr; gap:7px; margin-top:12px}
-.robot-actions button {padding-inline:3px; font-size:12px; gap:3px; min-height:38px}
-.robot-actions .icon {width:14px; height:14px}
-#robotFollow:enabled {background:var(--accent); color:var(--ink); border-color:#bcd644}
-#robotPause:enabled {background:#fff3cb; color:#72460b; border-color:#f1ca61}
-#robotStop:enabled {background:#fff1ee; color:var(--warn); border-color:#eab6aa}
-#robotFollow:enabled:hover,#robotPause:enabled:hover,#robotStop:enabled:hover {filter:brightness(.95)}
-.dock p.robot-shortcuts {font-size:11px; text-align:center}
-kbd {font:inherit; color:var(--ink); border:1px solid #d8e0df; background:#f7f8f8; border-radius:4px; padding:0 4px}
-kbd:not(:first-child) {margin-left:6px}
-.dock p:not(.robot-shortcuts) {line-height:1.4}
-#robotMessage {font-size:12px; text-align:center}
+.ring-legend i {display:block; width:13px; height:13px; border-radius:50%}
+.ring-outer {border:2px dashed #4084d8}
+.ring-inner {border:2px solid #1b9a8c}
+.ring-legend .ring-dot {width:8px; height:8px; background:#e8b422}
+.home-settings .section-heading {justify-content:flex-start; gap:14px}
+#deviceTab {margin-left:-7px; color:var(--green)}
+.home-settings label,.home-settings button:not(.section-heading button,.pose-preview button,.picker button) {margin-top:12px}
+.home-settings button:not(.section-heading button) {width:100%}
+.home-joints label {margin-top:0}
+.home-angles {gap:7px 12px; font-size:12px}
+.home-angles div {display:flex; gap:4px; justify-content:space-between; flex-wrap:wrap}
+.home-angles dt {color:var(--muted)}
+.pose-preview {margin-top:20px; padding-top:16px; border-top:1px solid var(--line); grid-template-columns:1fr 1fr}
+.pose-preview button[aria-pressed=true] {color:var(--green); border-color:var(--green); background:var(--tint)}
+/* While teaching, keep support instructions, feedback and save in view. */
+.teaching :is(#homeIntro,#homePicker,#homeAngles,#deviceTab,.pose-preview,.preview-note,
+              #homeEditor>summary,.gravity-confirm,#gravityStart) {display:none}
+.teaching #homeEditor {border:0; margin-top:0}
+body:not(.teaching) :is(#gravityStatus,#gravitySave) {display:none}
+.dock {margin-top:auto; border-top:1px solid var(--line); background:var(--panel); flex:none; max-height:48%}
+.dock:not(:has(> :not([hidden],:empty))) {display:none}
+.dock:has(#simulationShortcut:not([hidden])) {border-top:0}
+.panel .primary {width:100%; min-height:44px; font-size:14px; font-weight:600; border-radius:10px}
+#simulationShortcut p,.camera-actions p {text-align:center; margin:0 0 12px}
+#startConfirm>p {margin-top:0}
+#robotStart {margin-top:13px}
+#robotStartReason,#robotMessage {text-align:center}
+#autoHomeHint,.panel .caution {color:var(--amber); font-weight:500; margin:0 0 9px}
+.running .dock {padding-top:0}
+.running #autoHomeHint {margin:9px 0 0}
+.dock:has(#robotSafetyStatus:not(:empty),#thermalStatus:not([hidden]),#zeroStatus:not([hidden])) .robot-shortcuts {display:none}
+.robot-actions {
+  position:sticky; top:0; z-index:1; background:var(--panel);
+  gap:7px; margin:0; padding:12px 0 3px;
+}
+.robot-actions button {padding-inline:3px; font-size:12px; gap:3px; min-height:40px}
+#robotPause:enabled {background:var(--amber-bg); color:var(--amber); border-color:transparent}
+#robotStop:enabled {background:var(--warn-bg); color:var(--warn); border-color:transparent}
+#robotPause[hidden]+#robotStop {grid-column:1/-1}
+#robotPause:enabled:hover,#robotStop:enabled:hover {border-color:currentColor}
+.dock .robot-shortcuts {font-size:11px; text-align:center; line-height:2}
+kbd {color:var(--text); font:inherit; background:var(--surface); border:1px solid var(--border); border-radius:4px; padding:0 4px}
+kbd:not(:first-child) {margin-left:5px}
 .panel .error,#thermalStatus,#robotSafetyStatus:not(:empty) {color:var(--warn); font-weight:550}
-#zeroStatus,#thermalStatus,#robotSafetyStatus:not(:empty) {background:#fff4ed; padding:8px; border-radius:7px}
+#zeroStatus,#thermalStatus,#robotSafetyStatus:not(:empty) {background:var(--warn-bg); border-radius:8px; padding:9px}
 #zeroStatus:not(.error) {background:var(--tint); color:var(--green)}
-.live-camera {padding:13px var(--inset); border-bottom:1px solid var(--line); background:#f9fbfa; flex:none}
+
+/* Both camera modes share a single preview, including when enlarged. */
+.live-camera {padding:var(--inset); border-bottom:1px solid var(--line); flex:none}
 .live-camera.pose-only {display:none}
-.live-camera-heading {display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; font-size:12px; font-weight:600}
-#previewStatus {color:var(--green)}
-.live-camera-frame {position:relative; background:#1b2427; color:white; border-radius:9px; display:grid; place-items:center; aspect-ratio:16/9; width:100%; max-height:26vh; overflow:hidden}
+.live-camera-heading {font-size:13px; font-weight:600; flex-wrap:wrap; gap:6px 10px}
+#previewStatus {font-size:12px; font-weight:500; color:var(--muted)}
+#expandCamera {margin-left:auto; font-size:12px; padding:5px 8px; min-height:30px}
+.live-camera-frame.active {background:#0e151b}
+.live-camera:not(:has(.live-camera-frame.active)) :is(#previewStatus,#expandCamera[aria-pressed=false]) {display:none}
 .live-camera-frame video,.live-camera-frame img {position:absolute; inset:0; width:100%; height:100%; object-fit:contain}
 .live-camera-frame video {transform:scaleX(-1)}
-#cameraPlaceholder,.camera-fps {font-size:11px; color:#d5ddda}
-.live-camera-frame.active #cameraPlaceholder {display:none}
-.camera-fps {position:absolute; bottom:5px; right:5px; padding:2px 6px; border-radius:4px; background:#0f191ad9}
-.camera-controls {padding-top:16px}
-@media (min-width:921px) and (max-height:825px) {
-  :root {--header:60px; --gap:12px; --inset:16px}
-  .telemetry {padding-bottom:14px}
-  .state-row {padding:10px 0}
-  .joint-heading {margin:10px 0}
-  .dock {padding-block:10px}
-  .settings-scroll>section {padding:13px 0}
-  .settings-scroll h2 {margin-bottom:9px}
-  .live-camera-frame {max-height:21vh}
-}
-@media (max-width:1120px) {
-  #cameraMount,h1 {display:none}
-  .joint-list {gap:13px}
-  .joint {grid-template-columns:auto; gap:3px}
-  .joint b {text-align:left; font-size:14px}
-  .bar {grid-row:3}
-}
-@media (max-width:920px), (max-height:600px) {
-  :root {--gap:12px; --inset:16px}
-  .shell {display:flex; flex-direction:column; height:auto}
-  .viewport,.panel {overflow:visible}
-  .stage {height:clamp(430px,68vw,650px)}
-  .settings-scroll,.dock,.camera-controls {overflow:visible; max-height:none}
-  .dock {position:sticky; bottom:0; z-index:3; border-radius:0 0 var(--radius) var(--radius)}
-  .live-camera-frame {max-height:50vh}
-  .joint-list {grid-template-columns:repeat(6,1fr)}
-  .top {padding:0 15px}
-  #modeLabel,.identity span {display:none}
-}
-@media (max-width:700px) {
-  :root {--header:auto; --gap:9px; --inset:13px; --radius:12px}
-  .top {grid-template-columns:1fr auto; gap:10px; padding:10px 14px}
-  .mode-switch {grid-row:2; grid-column:1/-1}
-  .mode-switch button {flex:auto; font-size:12px; padding-inline:5px}
-  .identity span {display:block}
-  .brand {width:32px; height:32px}
-  .identity b {font-size:21px}
-  .stage {height:clamp(390px,90vw,510px)}
-  .stage-top {top:10px; flex-wrap:wrap}
-  .stage-heading {gap:6px}
-  .stage-heading h2 {font-size:13px}
-  .gesture-note {display:none}
-  .views button {padding-inline:7px; font-size:12px}
-  #scene {inset:49px 0 55px}
-  .view-tools {right:7px; padding:2px}
-  .view-tools button {width:28px; min-height:29px}
-  .axes {left:10px; width:50px; height:50px; bottom:62px}
-  .model-choice label {font-size:0; gap:0}
-  .camera-brief {font-size:11px; text-align:right}
-  .state-row {grid-template-columns:repeat(2,minmax(0,1fr)); padding:13px 0}
-  .state-row div:nth-child(3) {border:0; padding-left:0}
-  .state-row strong {font-size:14px}
-  .joint-list {grid-template-columns:repeat(3,1fr); gap:13px}
-  #source {font-size:11px}
-  .dock {position:static}
-  .panel {overflow:hidden}
-}
-@media (prefers-reduced-motion:reduce) {button {transition:none}}
-
-/* Expand a single image stream in place of the 3D view. Controls stay available. */
-#expandCamera {margin-left:auto; font-size:12px; padding:4px 9px; min-height:30px}
-.viewport>.live-camera {display:flex; flex-direction:column; min-height:0; min-width:0; border:1px solid var(--line); border-radius:var(--radius); padding:0; overflow:hidden}
-.viewport>.live-camera .live-camera-heading {padding:13px var(--inset); margin:0; background:white}
+#cameraPlaceholder {display:grid; place-items:center; gap:8px; font-size:13px}
+.live-camera-frame.active #cameraPlaceholder,.live-camera-frame:not(.active) .camera-fps {display:none}
+.camera-fps {position:absolute; bottom:6px; right:6px; font-size:11px; color:#e8f0f6; background:#0f191ad9; border-radius:4px; padding:2px 6px}
+.viewport>.live-camera {display:flex; flex-direction:column; min-height:0; min-width:0; padding:0}
+.viewport>.live-camera .live-camera-heading {padding:14px var(--inset); margin:0}
 .viewport>.live-camera .live-camera-frame {flex:1; min-height:0; aspect-ratio:auto; max-height:none; border-radius:0}
-.running .robot-actions {margin-top:0}
-@media (max-width:1150px) {
-  #modelStatus {font-size:10px; max-width:110px}
+.camera-actions {margin-top:auto; padding-top:24px}
+#recenter {width:100%; margin-top:9px}
+#recenter:disabled {display:none}
+
+@media (min-width:801px) and (max-height:820px) {
+  :root {--header:60px; --inset:20px}
+  .stage-top {padding-top:13px}
+  .telemetry {padding-bottom:14px}
+  .joint-heading {margin:11px 0}
+  .state-row {padding:9px 0}
+  .dock,.settings-scroll {padding-block:14px}
+  .setting-row {min-height:46px}
+  .section-heading,.live-camera-heading {margin-bottom:10px}
+  .live-camera-frame {max-height:22vh}
+  .model-choice {margin-top:10px; padding-top:16px}
+  .model-choice h2 {margin-bottom:10px}
+  #gripPreview {margin-top:10px}
+}
+@media (min-width:801px) and (max-height:790px) {
+  .settings-scroll,.dock {padding-block:12px}
+  .section-heading {margin-bottom:8px}
+  .setting-row {min-height:40px}
+  #homeShortcut {margin-top:3px}
+  #d435iRange {margin-top:6px; padding-bottom:3px}
+  #d435iRange p {margin-top:5px}
+  .distance-heading {margin-bottom:6px}
+  .model-choice {margin-top:4px; padding-top:12px}
+  .model-choice h2 {margin-bottom:8px; font-size:15px}
+  #gripPreview {margin-top:6px}
+  #robotStart {margin-top:10px}
+}
+@media (max-width:1100px) {
+  .joint {grid-template-columns:auto; gap:4px}
+  .joint b {text-align:left}
+  .bar {grid-row:3}
   .views button {padding-inline:8px}
+  .identity,.identity h1 {gap:10px}
+  .identity h1 {padding-left:10px}
 }
-@media (max-width:920px), (max-height:600px) {
-  .viewport>.live-camera {height:clamp(360px,68vw,650px)}
-  .running .shell {padding-bottom:192px}
-  .running .dock {position:fixed; bottom:0; left:0; right:0; z-index:5; border-radius:0; padding-block:11px; padding-bottom:max(11px,env(safe-area-inset-bottom)); max-height:38dvh; overflow:auto}
+@media (max-width:930px) {
+  .identity h1 span {display:none}
+  .mode-switch {gap:14px}
+  .mode-switch button {font-size:13px}
+  .views button,.view-tools button {padding-inline:7px; font-size:12px}
+  .view-tools {gap:0}
 }
-@media (max-width:700px) {
-  .stage-heading h2 {font-size:0; gap:0}
-  .stage-heading .icon {display:none}
-  .stage-heading {gap:0}
-  .views button {padding-inline:7px}
-  .stage-top {justify-content:center}
-  #modelStatus {display:block; border:0; padding:0; font-size:10px; max-width:none}
-  .running .robot-shortcuts {display:none}
-}
-@media (max-width:445px) {
-  #modelStatus {position:absolute; left:0; top:40px; pointer-events:none}
-  .view-tools {top:auto; bottom:62px; right:10px; transform:none; display:flex}
-  .stage:has(#gripPreview:not([hidden])) .view-tools {bottom:96px}
-}
-#gripPreview {gap:9px; font-size:12px; white-space:nowrap}
-#gripPreviewValue {margin:0; padding:0; min-height:26px; width:clamp(68px,7vw,120px); cursor:pointer; accent-color:#618323}
-#gripPreviewLabel {min-width:32px; color:var(--green); font:600 12px ui-monospace,monospace}
-#autoHomeHint {margin:0 0 9px; font-size:11px; color:#765015}
-@media (max-width:1240px) {
-  #cameraMount {display:none}
-}
-@media (min-width:921px) and (max-width:1130px) {
-  .model-choice label:first-child {font-size:0; gap:0}
-  .camera-brief .icon {display:none}
+@media (max-width:800px), (max-height:560px) {
+  :root {--inset:20px; --header:60px}
+  .shell {display:flex; flex-direction:column; height:auto}
+  .stage {height:clamp(370px,64vw,570px)}
+  .settings-scroll,.camera-controls,.dock {overflow:visible; max-height:none}
+  .panel {border-left:0; border-top:1px solid var(--line)}
+  .settings-scroll:has(#cameraEmpty:not([hidden])) {display:flex; flex-direction:column}
+  .settings-scroll:has(#cameraEmpty:not([hidden])) .model-choice {order:-1; padding:0 0 16px; margin:0 0 14px; border-top:0; border-bottom:1px solid var(--line)}
+  .live-camera-frame {max-height:45vh}
+  .viewport>.live-camera {height:clamp(360px,66vw,600px)}
+  .setting-row {min-height:50px}
+  .running .shell {padding-bottom:38dvh}
+  .running .dock {
+    position:fixed; bottom:0; left:0; right:0; z-index:5; padding-block:12px;
+    padding-bottom:max(12px,env(safe-area-inset-bottom)); max-height:38dvh; overflow:auto;
+  }
 }
 @media (max-width:740px) {
-  .stage:has(#gripPreview:not([hidden])) .model-choice {flex-wrap:wrap; gap:5px}
-  .stage:has(#gripPreview:not([hidden])) #gripPreview {order:1; width:100%; justify-content:space-between}
-  #gripPreviewValue {flex:1}
-  .stage:has(#gripPreview:not([hidden])) #scene {bottom:88px}
-  .stage:has(#gripPreview:not([hidden])) .axes {bottom:90px}
+  :root {--header:auto; --inset:18px}
+  .top {grid-template-columns:1fr auto; gap:6px; padding:10px 16px 0}
+  .mode-switch {grid-row:2; grid-column:1/-1; justify-content:center; gap:30px; height:40px}
+  .mode-switch button {padding-inline:4px}
+  .brand {--logo:72px; width:57px; height:31px}
+  .identity b {font-size:18px}
+  .identity h1 span {display:block; font-size:12px}
+  .connection {font-size:12px; padding-right:10px; margin-right:2px; gap:6px}
+  .utilities button {min-height:34px; min-width:30px; font-size:12px; padding-inline:6px}
+  .stage-top {padding-top:14px}
+  .state-row {grid-template-columns:repeat(2,minmax(0,1fr)); padding:13px 0}
+  .joint-heading {margin:13px 0}
+  #source {font-size:11px}
+  .telemetry {padding-bottom:14px}
+  .running .robot-shortcuts {display:none}
 }
-.settings-switch {display:flex; gap:24px; padding:0 var(--inset); flex:none; border-bottom:1px solid var(--line)}
-.settings-switch button {background:none; border:none; border-bottom:3px solid transparent; min-height:46px; padding:9px 0 6px; border-radius:0; color:var(--muted)}
-.settings-switch button:hover:enabled {background:none; color:var(--ink)}
-.settings-switch [aria-pressed=true] {border-color:#9ac62e; color:var(--ink)}
-#homeShortcut {max-width:100%; display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-size:12px; color:var(--green); background:none; border:0; padding:0; margin-bottom:7px; min-height:22px}
-#homeShortcut::after {content:'  ›'; color:#526756}
-#homeShortcut:hover {text-decoration:underline}
-.robot-camera label[for=robotCameraDevice] {position:absolute; clip-path:inset(50%); height:1px; width:1px; overflow:hidden}
-.settings-scroll>section {padding:15px 0}
-.settings-scroll h2 {margin-bottom:10px}
-@media (max-height:825px) and (min-width:921px) {
-  .settings-switch button {min-height:36px; padding:4px 0 2px}
-  .settings-scroll>section {padding:12px 0}
-  .dock {padding-block:9px}
+@media (max-width:510px) {
+  .identity h1 span {display:none}
+  .stage {height:clamp(368px,55svh,510px); grid-template-rows:auto minmax(0,1fr) auto auto}
+  .stage-top {display:contents}
+  .views {margin:12px auto 0; width:calc(100% - 2*var(--inset))}
+  .views button {flex:1; min-height:32px; padding-inline:3px}
+  .view-tools {grid-row:3; justify-content:center; gap:10px; margin:0}
+  .view-tools button {min-width:38px; min-height:34px}
+  #scene {grid-row:2}
+  .telemetry.empty {padding:6px var(--inset) 12px}
+  .joint-list {grid-template-columns:repeat(3,1fr); gap:14px}
+  .joint {grid-template-columns:auto 1fr}
+  .joint b {text-align:right}
+  .bar {grid-row:2}
+  .connection {max-width:95px}
+  .live-camera-heading {font-size:12px}
+  .segments span {height:34px}
+}
+@media (max-width:380px) {
+  .identity {gap:7px}
+  .identity h1 {padding-left:7px}
+  .identity b {font-size:17px}
+  .connection {max-width:78px; padding-right:6px}
+  .mode-switch button {font-size:12px}
+  .setting-row {font-size:13px; gap:7px}
+}
+@media (prefers-reduced-motion:reduce) {
+  button {transition:none}
 }

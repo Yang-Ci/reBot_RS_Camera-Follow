@@ -42,6 +42,7 @@ CHECKS = (
 EXTENDED_CHECKS = (
     Check('automatic calibration (fake devices)', ('tools/test_auto_calibrate_camera.py',)),
     Check('browser gesture policy', ('--test', 'tools/test_webcam_control.cjs'), executable='node'),
+    Check('browser interface and gripper', ('--test', 'tools/test_web_ui.cjs'), executable='node'),
 )
 
 
